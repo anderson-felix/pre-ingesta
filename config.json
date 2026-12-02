@@ -1,0 +1,86 @@
+{
+  "settings": {
+    "mes_ref": "202608",
+    "history_path": "./state/processing_history.json",
+    "log_path": "./logs",
+    "output_encoding": "utf-8",
+    "output_delimiter": ",",
+    "source_filename_column": "nome_arquivo",
+    "mes_ref_column": "mes_ref",
+    "continue_on_error": true
+  },
+  "csv-encoding-conversor": [
+    {
+      "id": "balancete_BRA",
+      "prefix": "",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\PeopleSoft\\LA_BRA_BALANCETE_MOV_RAMO_RC.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "encoding": "windows-1252",
+      "delimiter": ",",
+      "have_mes_ref": true
+    },
+    {
+      "id": "balancete_BRE",
+      "prefix": "",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\PeopleSoft\\LA_BRE_BALANCETE_MOV_RAMO_RC.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "encoding": "windows-1252",
+      "delimiter": ",",
+      "have_mes_ref": true
+    }
+  ],
+  "mdb-to-csv": [
+    {
+      "id": "fip_susep",
+      "prefix": "",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\FIP\\FIP_BRA_{mes_ref}_????????.mdb",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": [
+        "*"
+      ],
+      "have_mes_ref": true,
+      "mes_ref_regex": "^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$"
+    }
+  ],
+  "xlsx-to-csv": [
+    {
+      "id": "rvne_ibnr",
+      "prefix": "",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\Excel\\RVNE\\Base_RVNE.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": [
+        "*"
+      ],
+      "have_mes_ref": true,
+      "formula_policy": "reject",
+      "column_formats": {}
+    }
+  ],
+  "txt-tunnel": [
+    {
+      "id": "memoria_calculo",
+      "prefix": "",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\GEPRO\\Memória de Calculo PPNG\\06513_Memoria_Calculo_PPNG_v2_202608.txt",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal"
+    }
+  ],
+  "metadata-builder": [
+    {
+      "id": "metadata_self_ingesta",
+      "prefix": "",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "final_path": ".",
+      "output_filename": "file_metadata.csv",
+      "schema_name": "Mensal",
+      "recursive": false,
+      "output_encoding": "utf-8-sig",
+      "extensions": [".csv", ".txt"],
+      "sample_bytes": 50000,
+      "overrides": []
+    }
+  ]
+}
+ 
+ 
+ 
+ 

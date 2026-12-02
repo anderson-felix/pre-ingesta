@@ -1,0 +1,983 @@
+"""Todos os testes usam TemporaryDirectory; nenhum caminho produtivo é acessado."""
+
+import contextlib
+import csv
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from openpyxl import Workbook
+
+from pre_ingesta import run
+from pre_ingesta.common import locks, mes_ref, normalize_headers
+from pre_ingesta.config import load_config
+from pre_ingesta.converters import MdbBackend
+from pre_ingesta.metadata import COLUMNS
+
+
+class FakeMdb:
+    def __init__(self, tables=("GRUPO_RAMOS", "MOV_RAMOS"), incomplete=False):
+        self.tables, self.incomplete = list(tables), incomplete
+
+    def inspect(self, source, job, stage):
+        return self.tables
+
+    def extract(self, source, job, names, stage, *, headers_only=False):
+        result = {}
+        for i, name in enumerate(names):
+            if self.incomplete and i == len(names) - 1:
+                break
+            path = Path(stage) / f"raw-{i}.csv"
+            path.write_text("Código,Valor\n" + ("" if headers_only else "001,123.4567890123456789\n"), encoding="utf-8")
+            result[name] = path
+        return result
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "in").mkdir()
+        self.config_path = self.root / "config.json"
+        self.cfg = {"settings": {"history_path": "state/history.json", "log_path": "logs", "continue_on_error": True},
+                    "csv-encoding-conversor": [], "xlsx-to-csv": [], "mdb-to-csv": [], "txt-tunnel": [],
+                    "metadata-builder": [{"id": "metadata", "source_path": "out", "final_path": ".", "output_filename": "file_metadata.csv"}]}
+
+    def add_job(self, processor="csv-encoding-conversor", **options):
+        job = {"id": "job", "source_path": "in/*", "final_path": "out/MENSAL"}
+        if processor not in ("txt-tunnel",):
+            job["have_mes_ref"] = True
+        if processor == "csv-encoding-conversor":
+            job.update(encoding="windows-1252", delimiter=";")
+        if processor in ("xlsx-to-csv", "mdb-to-csv"):
+            job["tabs"] = ["*"]
+        job.update(options)
+        self.cfg[processor].append(job)
+        return job
+
+    def source(self, name="BASE_202601.csv", content="Código;Descrição;Valor\n001;NA;12345678901234567890\n"):
+        path = self.root / "in" / name
+        path.write_bytes(content.encode("cp1252"))
+        return path
+
+    def workbook(self, name="BASE_202602.xlsx", sheets=None):
+        wb = Workbook()
+        wb.remove(wb.active)
+        for title, rows in (sheets or {"PREMIOS": [["Código", "Valor"], ["001", "NA"]], "SINISTROS": [["ID"], ["0002"]]}).items():
+            sheet = wb.create_sheet(title)
+            for row in rows:
+                sheet.append(row)
+        path = self.root / "in" / name
+        wb.save(path)
+        wb.close()
+        return path
+
+    def execute(self, **kwargs):
+        self.config_path.write_text(json.dumps(self.cfg, ensure_ascii=False), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            return run(self.config_path, **kwargs)
+
+    def read_csv(self, path):
+        with Path(path).open(encoding="utf-8", newline="") as stream:
+            return list(csv.reader(stream))
+
+    def history(self):
+        return json.loads((self.root / "state/history.json").read_text(encoding="utf-8"))["entries"]
+
+    def test_csv_full_contract(self):
+        self.add_job()
+        self.source(content='"Código";"Descrição; especial";Valor\n001;"ação, com ""aspas""\ne outra linha";NULL\n002;NA;12345678901234567890\n')
+        result = self.execute()
+        self.assertEqual(result["status"], "success")
+        output = self.root / "out/MENSAL/BASE_202601.csv"
+        self.assertFalse(output.read_bytes().startswith(b"\xef\xbb\xbf"))
+        rows = self.read_csv(output)
+        self.assertEqual(rows[0], ["Codigo", "Descricao_especial", "Valor", "nome_arquivo", "mes_ref"])
+        self.assertEqual(rows[1], ["001", 'ação, com "aspas"\ne outra linha', "NULL", "BASE_202601.csv", "202601"])
+        self.assertEqual(rows[2][1:3], ["NA", "12345678901234567890"])
+        self.assertTrue(next(iter(self.history().values()))["last_success"]["outputs"][0]["header_mapping"])
+
+    def test_output_prefix_per_job(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job(source_path="in/Balancete.csv", prefix="BRA_")
+        self.add_job("xlsx-to-csv", id="excel", source_path="in/RVNE.xlsx", prefix="XL-")
+        self.add_job("mdb-to-csv", id="access", source_path="in/FIP.mdb", prefix="FIP")
+        self.add_job("txt-tunnel", id="txt", source_path="in/Memoria.txt", prefix="TXT_")
+        self.cfg["metadata-builder"][0]["prefix"] = "Catalogo_"
+        self.source("Balancete_202608.csv")
+        self.workbook("RVNE_202608.xlsx")
+        self.source("FIP_202608.mdb", "mock")
+        txt = self.source("Memoria.txt", "Codigo;Texto\n001;ação\n")
+        result = self.execute(mdb_backend=FakeMdb())
+        self.assertEqual(result["status"], "success", result["failures"])
+        origins = {
+            "BRA_Balancete_202608.csv": "Balancete_202608.csv",
+            "XL-RVNE_202608__PREMIOS.csv": "RVNE_202608.xlsx",
+            "XL-RVNE_202608__SINISTROS.csv": "RVNE_202608.xlsx",
+            "FIPFIP_202608__GRUPO_RAMOS.csv": "FIP_202608.mdb",
+            "FIPFIP_202608__MOV_RAMOS.csv": "FIP_202608.mdb",
+        }
+        expected = set(origins) | {"TXT_Memoria.txt"}
+        self.assertEqual({Path(p).name for p in result["outputs"]}, expected)
+        for output in map(Path, result["outputs"]):
+            if output.name in origins:
+                self.assertEqual(self.read_csv(output)[1][-2:], [origins[output.name], "202608"])
+            else:
+                self.assertEqual(output.read_bytes(), txt.read_bytes())
+        catalog = Path(result["metadata"][0]["path"])
+        self.assertEqual(catalog.name, "Catalogo_file_metadata.csv")
+        self.assertEqual({row[1] for row in self.read_csv(catalog)[1:]}, expected)
+        self.assertEqual(self.execute(mdb_backend=FakeMdb())["skipped"], 4)
+
+    def test_empty_prefix_keeps_legacy_history_and_changed_prefix_uses_new_name(self):
+        job = self.add_job()
+        self.source()
+        previous = Path(self.execute()["outputs"][0])
+        for blank in ("", None, "   "):
+            job["prefix"] = blank
+            self.assertEqual(self.execute()["skipped"], 1)
+        job["prefix"] = "BRA_"
+        self.assertIn("Saídas antigas", self.execute()["failures"][0]["error"])
+        previous.rename(self.root / "arquivado.csv")
+        result = self.execute()
+        self.assertEqual(result["reprocessed"], 1)
+        self.assertEqual(Path(result["outputs"][0]).name, "BRA_BASE_202601.csv")
+
+    def test_headers_deterministic_and_unique(self):
+        names, _ = normalize_headers(["A", "A", "A_2", "", "á", "!!!", "Descrição/Valor"])
+        self.assertEqual(names, ["A", "A_3", "A_2", "coluna_4", "a_4", "coluna_6", "Descricao_Valor"])
+
+    def test_invalid_competence(self):
+        self.add_job()
+        for filename in ("BASE.csv", "BASE_202613.csv", "BASE_202600.csv", "BASE_202601_BRA.csv", "BASE_20261.csv"):
+            with self.subTest(filename=filename):
+                self.source(filename)
+        result = self.execute()
+        self.assertEqual(len([f for f in result["failures"] if f["stage"] == "preflight"]), 5)
+        self.assertFalse(list((self.root / "out").rglob("*.csv")))
+
+    def test_without_competence_does_not_drop_business_column(self):
+        self.add_job(have_mes_ref=False)
+        self.source("BASE.csv", "mes_ref;valor\nlegado;001\n")
+        self.assertEqual(self.execute()["status"], "success")
+        self.assertEqual(self.read_csv(self.root / "out/MENSAL/BASE.csv"), [["mes_ref", "valor", "nome_arquivo"], ["legado", "001", "BASE.csv"]])
+
+    def test_without_competence_no_column_created(self):
+        self.add_job(have_mes_ref=False)
+        self.source("BASE.csv")
+        self.execute()
+        self.assertNotIn("mes_ref", self.read_csv(self.root / "out/MENSAL/BASE.csv")[0])
+
+    def test_without_competence_business_column_accepts_metadata_override(self):
+        self.add_job(have_mes_ref=False)
+        self.source("BASE.csv", "mes_ref;valor\n42;001\n")
+        self.cfg["metadata-builder"][0]["overrides"] = [{"file_pattern": "**/*.csv", "columns": {"mes_ref": {"type": "Integer"}}}]
+        self.assertEqual(self.execute()["status"], "success")
+        self.assertTrue(any(row[2:4] == ["mes_ref", "Integer"] for row in self.read_csv(self.root / "file_metadata.csv")))
+
+    def test_explicit_legacy_regex(self):
+        self.add_job(mes_ref_regex=r"_(?P<mes_ref>[0-9]{6})_BRA$")
+        self.source("FIP_SUSEP_202603_BRA.csv")
+        self.assertEqual(self.execute()["status"], "success")
+        self.assertEqual(self.read_csv(self.root / "out/MENSAL/FIP_SUSEP_202603_BRA.csv")[1][-1], "202603")
+
+    def test_global_mes_ref_rollover(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job(source_path="in/BASE.csv")
+        self.add_job(id="fixo", source_path="in/FIXO_202601.csv", have_mes_ref=False)
+        for name in ["BASE_202608.csv", "BASE_202609.csv", "BASE.csv", "FIXO_202601.csv"]:
+            self.source(name)
+        first = self.execute()
+        self.assertEqual(first["status"], "success", first["failures"])
+        self.assertEqual({Path(p).name for p in first["outputs"]}, {"BASE_202608.csv", "FIXO_202601.csv"})
+        self.cfg["settings"]["mes_ref"] = "202609"
+        second = self.execute()
+        self.assertEqual(second["status"], "success", second["failures"])
+        self.assertEqual(second["skipped"], 1)
+        self.assertEqual([Path(p).name for p in second["outputs"]], ["BASE_202609.csv"])
+        self.assertEqual(self.read_csv(second["outputs"][0])[1][-2:], ["BASE_202609.csv", "202609"])
+        self.assertEqual(second["metadata"][0]["files"], 3)
+        self.assertEqual(self.execute()["skipped"], 2)
+        (self.root / "in/BASE_202609.csv").unlink()
+        missing = self.execute()
+        self.assertEqual(missing["status"], "success", missing["failures"])
+        self.assertEqual(missing["skipped"], 2)
+        self.assertEqual(len(self.read_csv(second["outputs"][0])), 2)
+
+    def test_global_mes_ref_legacy_filename_glob_and_directory(self):
+        self.cfg["settings"]["mes_ref"] = "202609"
+        job = self.add_job()
+        self.source("BASE_202608.csv")
+        self.source("BASE_202609.csv")
+        self.source("BASE.csv")
+        self.source("BASE_202609_extra.csv")
+        for pattern in ["in/BASE_202608.csv", "in/BASE_202609.csv", "in/BASE_.csv", "in/BASE_*.csv", "in"]:
+            with self.subTest(pattern=pattern):
+                job["source_path"] = pattern
+                result = self.execute()
+                self.assertEqual(result["status"], "success", result["failures"])
+                self.assertEqual([Path(f["source"]).name for f in result["files"]], ["BASE_202609.csv"])
+        self.cfg["settings"]["mes_ref"] = "202610"
+        missing = self.execute()
+        self.assertEqual(missing["found"], 0)
+        self.assertEqual(missing["status"], "success", missing["failures"])
+        self.assertEqual(Path(missing["outputs"][0]).name, "BASE_202610.csv")
+        self.assertEqual(Path(missing["files"][0]["header_template"]).name, "BASE_202609.csv")
+        self.assertEqual(len(self.read_csv(missing["outputs"][0])), 1)
+
+    def test_missing_month_csv_header_then_real_with_identical_attributes(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job(source_path="in/BASE.csv", prefix="BRA_")
+        old = self.source("BASE_202606.csv", '"Código\nmovimento";"Débito; líquido"\n001;22\n')
+        self.source("BASE_202607.csv", "")  # Modelo mais recente sem cabeçalho.
+        self.source("OUTRA_202607.csv", "Errada\nA\n")
+        self.source("BASE_202609.csv", "Posterior\nB\n")
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        output = Path(result["outputs"][0])
+        headers = ["Codigo_movimento", "Debito_liquido", "nome_arquivo", "mes_ref"]
+        self.assertEqual(output.name, "BRA_BASE_202608.csv")
+        self.assertEqual(self.read_csv(output), [headers])
+        self.assertEqual(result["files"][0]["outputs"][0]["record_count"], 0)
+        self.assertEqual(Path(result["files"][0]["header_template"]), old)
+        self.assertEqual([r[2] for r in self.read_csv(self.root / "file_metadata.csv")[1:]], headers)
+        self.assertFalse((old.parent / "BASE_202608.csv").exists())
+        self.assertEqual(self.execute()["skipped"], 1)
+        current = old.with_name("BASE_202608.csv")
+        current.write_bytes(old.read_bytes())
+        os.utime(current, ns=(old.stat().st_atime_ns, old.stat().st_mtime_ns))
+        actual = self.execute()
+        self.assertEqual(actual["reprocessed"], 1)
+        self.assertEqual(self.read_csv(output), [headers, ["001", "22", current.name, "202608"]])
+        self.assertNotIn("header_template", next(iter(self.history().values()))["last_success"])
+
+    def test_missing_month_xlsx_uses_selected_sheet_headers_and_ignores_body(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job("xlsx-to-csv", source_path="in/RVNE.xlsx", tabs=["Saldos", "Mov"])
+        self.workbook("RVNE_202610.xlsx", {"Saldos": [["Conta"]], "Mov": [["Errada"]]})
+        self.workbook("RVNE_202609.xlsx", {"Saldos": [["Conta"], ["=1/0", 5]], "Mov": [["ID", "Crédito"]], "Ignorar": [["A"]]})
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual({Path(p).name: self.read_csv(p) for p in result["outputs"]}, {
+            "RVNE_202608__Saldos.csv": [["Conta", "coluna_2", "nome_arquivo", "mes_ref"]],
+            "RVNE_202608__Mov.csv": [["ID", "Credito", "nome_arquivo", "mes_ref"]]})
+        # Arquivo do mês presente mas inválido precisa seguir a conversão normal.
+        self.workbook("RVNE_202608.xlsx", {"Saldos": [["Conta"], ["=1/0"]], "Mov": [["ID"]]})
+        failed = self.execute()
+        self.assertEqual(failed["failures"][0]["stage"], "convert")
+        self.assertEqual(failed["outputs"], [])
+
+    def test_missing_month_mdb_retires_only_its_provisional_filenames(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job("mdb-to-csv", source_path="in/FIP_{mes_ref}_????????.mdb", prefix="AC_",
+                     mes_ref_regex=r"^FIP_(?P<mes_ref>[0-9]{6})_[0-9]{8}$")
+        self.source("FIP_202607_31082026.mdb", "mock")
+        backend = FakeMdb()
+        previous = self.execute(mdb_backend=backend)
+        self.assertEqual(previous["status"], "success", previous["failures"])
+        self.assertEqual(len(previous["outputs"]), 2)
+        for p in previous["outputs"]:
+            self.assertTrue(Path(p).name.startswith("AC_FIP_202608_31082026__"))
+            self.assertEqual(self.read_csv(p), [["Codigo", "Valor", "nome_arquivo", "mes_ref"]])
+        self.source("FIP_202608_30092026.mdb", "real")
+        failed = self.execute(mdb_backend=FakeMdb(incomplete=True))
+        self.assertTrue(failed["failures"])
+        self.assertTrue(all(Path(p).is_file() for p in previous["outputs"]))
+        actual = self.execute(mdb_backend=backend)
+        self.assertEqual(actual["status"], "success", actual["failures"])
+        self.assertTrue(all(not Path(p).exists() for p in previous["outputs"]))
+        self.assertTrue(all(self.read_csv(p)[1][-2:] == ["FIP_202608_30092026.mdb", "202608"] for p in actual["outputs"]))
+        self.assertEqual(actual["metadata"][0]["files"], 2)
+        self.assertEqual(self.execute(mdb_backend=backend)["skipped"], 1)
+
+    def test_missing_month_txt_header_from_configured_fields(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job("txt-tunnel", source_path="in/Memoria.txt", have_mes_ref=True, prefix="TXT_")
+        self.source("Memoria_202607.txt", "001|ABC\n002|XYZ\n")
+        self.cfg["metadata-builder"][0]["txt_formats"] = [
+            {"file_pattern": "**/TXT_*.txt", "encoding": "windows-1252", "delimiter": "|",
+             "has_header": False, "fields": ["Código", "Valor"]}]
+        self.cfg["metadata-builder"][0]["overrides"] = [{"file_pattern": "**/*.txt", "columns": {"Codigo": {"type": "Integer"}}}]
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        output = Path(result["outputs"][0])
+        self.assertEqual(output.read_text(encoding="cp1252").splitlines(), ["Código|Valor"])
+        real = self.source("Memoria_202608.txt", "12|Atual\n")
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(output.read_bytes(), real.read_bytes())
+
+    def test_no_matching_template_and_nonmonthly_job(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.cfg["metadata-builder"] = []
+        self.add_job(source_path="in/BASE.csv")
+        self.add_job(id="fixo", source_path="in/FIXO.csv", have_mes_ref=False)
+        self.source("OUTRA_202608.csv")
+        self.source("BASE_202613.csv")
+        self.source("FIXO_202607.csv")
+        result = self.execute()
+        self.assertEqual(result["status"], "warning")
+        self.assertIn("sem modelo de outra competência", result["warnings"][0])
+        self.assertFalse(result["outputs"])
+
+    def test_missing_month_keeps_published_header_if_template_disappears(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job(source_path="in/BASE.csv")
+        template = self.source("BASE_202607.csv")
+        first = self.execute()
+        self.assertEqual(first["status"], "success", first["failures"])
+        output = Path(first["outputs"][0])
+        header = output.read_bytes()
+        template.unlink()
+        retained = self.execute()
+        self.assertEqual(retained["status"], "success", retained["failures"])
+        self.assertEqual(retained["skipped"], 1)
+        self.assertEqual(output.read_bytes(), header)
+        self.assertEqual(retained["metadata"][0]["files"], 1)
+
+    def test_missing_month_preserves_preexisting_and_edited_outputs(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.cfg["metadata-builder"] = []
+        self.add_job(source_path="in/BASE.csv")
+        self.source("BASE_202607.csv")
+        output = self.root / "out/MENSAL/BASE_202608.csv"
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"Dados\n123\n")
+        self.assertIn("sem propriedade", self.execute()["failures"][0]["error"])
+        self.assertEqual(output.read_bytes(), b"Dados\n123\n")
+        output.unlink()
+        self.assertEqual(self.execute()["status"], "success")
+        output.write_bytes(b"Atualizado\n123\n")
+        result = self.execute()
+        self.assertIn("alterada externamente", result["failures"][0]["error"])
+        self.assertEqual(output.read_bytes(), b"Atualizado\n123\n")
+
+    def test_missing_month_txt_preserves_logical_header_format(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.add_job("txt-tunnel", source_path="in/Memoria.txt", have_mes_ref=True)
+        self.cfg["metadata-builder"][0]["txt_formats"] = [
+            {"file_pattern": "**/*.txt", "encoding": "cp1252", "delimiter": ";", "has_header": True}]
+        header = '"Código";"Descrição\r\nlonga"\r\n'.encode("cp1252")
+        self.source("Memoria_202607.txt").write_bytes(header + b"1;Anterior\r\n")
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(Path(result["outputs"][0]).read_bytes(), header)
+
+    def test_global_mes_ref_mdb_with_date_after_period(self):
+        job = self.add_job("mdb-to-csv", source_path="in/FIP_BRA_202608_30092026.mdb",
+                           mes_ref_regex=r"^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$")
+        self.source("FIP_BRA_202608_30092026.mdb", "mock")
+        self.assertEqual(self.execute(mdb_backend=FakeMdb())["status"], "success")
+        job["source_path"] = "in/FIP_BRA_{mes_ref}_????????.mdb"
+        self.cfg["settings"]["mes_ref"] = "202609"
+        self.source("FIP_BRA_202609_31102026.mdb", "mock")
+        self.source("FIP_BRA_202609_invalido.mdb", "mock")
+        result = self.execute(mdb_backend=FakeMdb())
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(result["found"], 1)
+        self.assertEqual(self.read_csv(result["outputs"][0])[1][-2:], ["FIP_BRA_202609_31102026.mdb", "202609"])
+
+    def test_global_mes_ref_txt_opt_in(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.cfg["metadata-builder"] = []
+        self.add_job("txt-tunnel", source_path="in/Memoria.txt", have_mes_ref=True)
+        selected = self.source("Memoria_202608.txt", "memória")
+        self.source("Memoria_202607.txt", "anterior")
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual([Path(p).name for p in result["outputs"]], [selected.name])
+        self.assertEqual(Path(result["outputs"][0]).read_bytes(), selected.read_bytes())
+
+    def test_reserved_columns_reused_and_reordered(self):
+        self.add_job()
+        self.source(content="nome_arquivo;mes_ref;A\nBASE_202601.csv;202601;001\n")
+        self.assertEqual(self.execute()["status"], "success")
+        self.assertEqual(self.read_csv(self.root / "out/MENSAL/BASE_202601.csv")[0], ["A", "nome_arquivo", "mes_ref"])
+
+    def test_reserved_conflicts(self):
+        self.add_job()
+        self.source(content="nome_arquivo;A\noutro.csv;001\n")
+        self.assertEqual(self.execute()["status"], "failed")
+        self.assertNotIn("last_success", next(iter(self.history().values())))
+
+    def test_reserved_duplicates(self):
+        self.add_job()
+        self.source(content="mes ref;mes_ref\n202601;202601\n")
+        self.assertEqual(self.execute()["status"], "failed")
+
+    def test_history_skip_then_mtime_config_missing_output(self):
+        job = self.add_job()
+        source = self.source()
+        first = self.execute()
+        self.assertEqual(first["first_processed"], 1)
+        self.assertEqual(self.execute()["skipped"], 1)
+        st = source.stat()
+        os.utime(source, ns=(st.st_atime_ns, st.st_mtime_ns + 123456700))
+        changed = self.execute()
+        self.assertEqual(changed["reprocessed"], 1)
+        self.assertIn("modificação", changed["files"][0]["reason"])
+        job["encoding"] = "latin-1"
+        configured = self.execute()
+        self.assertEqual(configured["reprocessed"], 1)
+        self.assertIn("configuração", configured["files"][0]["reason"])
+        Path(configured["outputs"][0]).unlink()
+        missing = self.execute()
+        self.assertEqual(missing["reprocessed"], 1)
+        self.assertEqual(missing["files"][0]["reason"], "saída ausente")
+
+    def test_processor_version_invalidates(self):
+        self.add_job()
+        self.source()
+        self.execute()
+        with patch.dict("pre_ingesta.common.PROCESSOR_VERSIONS", {"csv-encoding-conversor": "next"}):
+            self.assertEqual(self.execute()["reprocessed"], 1)
+
+    def test_comma_input_previously_parsed_as_one_column_is_reprocessed(self):
+        job = self.add_job(delimiter=";")
+        self.source(content="Unidade de Negócio,Ledger,Ano Fiscal,Conta Alterna,Product,Descrição Conta,Saldo Inicial,Débito,Credito,Saldo Mensal (Período),Saldo Cumulativo (até Período),Currency\n001,NA,2026,0001,0002,Conta,123.45,0,0,123.45,123.45,BRL\n")
+        wrong = self.execute()
+        self.assertEqual(len(self.read_csv(wrong["outputs"][0])[0]), 3)
+        job["delimiter"] = ","
+        fixed = self.execute()
+        self.assertEqual(fixed["reprocessed"], 1)
+        rows = self.read_csv(fixed["outputs"][0])
+        self.assertEqual(len(rows[0]), 14)
+        self.assertEqual(rows[1][:5], ["001", "NA", "2026", "0001", "0002"])
+
+    def test_configuration_change_selection_and_stale_outputs(self):
+        job = self.add_job("xlsx-to-csv")
+        self.workbook()
+        self.execute()
+        job["tabs"] = ["PREMIOS"]
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Saídas antigas", result["failures"][0]["error"])
+        stale = self.root / "out/MENSAL/BASE_202602__SINISTROS.csv"
+        stale.rename(self.root / "quarantine.csv")
+        self.assertEqual(self.execute()["reprocessed"], 1)
+
+    def test_xlsx_selection_and_star(self):
+        job = self.add_job("xlsx-to-csv", tabs=["PREMIOS"])
+        self.workbook()
+        result = self.execute()
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(len(result["outputs"]), 1)
+        self.assertEqual(self.read_csv(result["outputs"][0])[1], ["001", "NA", "BASE_202602.xlsx", "202602"])
+        job["tabs"] = "*"
+        result = self.execute()
+        self.assertEqual(len(result["outputs"]), 2)
+        success = next(iter(self.history().values()))["last_success"]
+        self.assertEqual({o["selector"] for o in success["outputs"]}, {"PREMIOS", "SINISTROS"})
+
+    def test_xlsx_missing_sheet(self):
+        self.add_job("xlsx-to-csv", tabs=["INEXISTENTE"])
+        self.workbook()
+        result = self.execute()
+        self.assertIn("inexistentes", result["failures"][0]["error"])
+        self.assertNotIn("last_success", next(iter(self.history().values())))
+
+    def test_xlsx_values_beyond_header(self):
+        self.add_job("xlsx-to-csv", tabs=["RVNE"], column_formats={"Codigo": "0000"})
+        self.workbook(sheets={"RVNE": [["Codigo"], [12], [], ["001", 1, 'valor, "extra"'],
+                                       [0, True, "NULL"]], "Ignorada": [["A"], ["=1/0"]]})
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(len(result["outputs"]), 1)
+        rows = self.read_csv(result["outputs"][0])
+        self.assertEqual(rows[0], ["Codigo", "coluna_2", "coluna_3", "nome_arquivo", "mes_ref"])
+        self.assertEqual([row[:3] for row in rows[1:]],
+                         [["0012", "", ""], ["001", "1", 'valor, "extra"'], ["0000", "true", "NULL"]])
+        self.assertEqual(rows[-1][3:], ["BASE_202602.xlsx", "202602"])
+
+    def test_xlsx_empty_header_only(self):
+        self.add_job("xlsx-to-csv")
+        self.workbook(sheets={"VAZIA": [["A", "B"]]})
+        result = self.execute()
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(len(self.read_csv(result["outputs"][0])), 1)
+
+    def test_xlsx_no_usable_header(self):
+        self.add_job("xlsx-to-csv")
+        self.workbook(sheets={"VAZIA": []})
+        self.assertEqual(self.execute()["status"], "failed")
+
+    def test_xlsx_filename_collision(self):
+        self.add_job("xlsx-to-csv")
+        self.workbook(sheets={"A<B": [["a"]], "A>B": [["b"]]})
+        result = self.execute()
+        self.assertIn("Colisão", result["failures"][0]["error"])
+
+    def test_xlsx_formula_reject_and_missing_cache(self):
+        job = self.add_job("xlsx-to-csv")
+        self.workbook(sheets={"BASE": [["Valor"], ["=1+1"]]})
+        result = self.execute()
+        self.assertIn("Fórmula", result["failures"][0]["error"])
+        job["formula_policy"] = "cached"
+        result = self.execute()
+        self.assertIn("cache", result["failures"][0]["error"])
+
+    def test_xlsx_explicit_identifier_format(self):
+        self.add_job("xlsx-to-csv", column_formats={"Codigo": "00000"})
+        self.workbook(sheets={"BASE": [["Codigo", "Texto"], [12, "NULL"]]})
+        result = self.execute()
+        self.assertEqual(self.read_csv(result["outputs"][0])[1][:2], ["00012", "NULL"])
+
+    def test_xls_clear_error(self):
+        self.add_job("xlsx-to-csv")
+        self.source("BASE_202601.xls", "fake")
+        self.assertIn(".xls não suportado", self.execute()["failures"][0]["error"])
+
+    def test_xlsx_failure_in_second_sheet_no_publication(self):
+        self.add_job("xlsx-to-csv")
+        self.workbook(sheets={"A": [["Good"], ["ok"]], "B": [["nome_arquivo"], ["wrong.xlsx"]]})
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(list((self.root / "out").rglob("*.csv")))
+        self.assertNotIn("last_success", next(iter(self.history().values())))
+
+    def test_txt_byte_identical(self):
+        self.add_job("txt-tunnel")
+        raw = b'COD;TEXTO\r\n001;A\xe7\xe3o\r\n'
+        (self.root / "in/text.txt").write_bytes(raw)
+        self.cfg["metadata-builder"][0]["txt_formats"] = [{"file_pattern": "**/*.txt", "encoding": "windows-1252", "delimiter": ";", "has_header": True}]
+        result = self.execute()
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(Path(result["outputs"][0]).read_bytes(), raw)
+        self.assertEqual(self.execute()["skipped"], 1)
+
+    def test_txt_autodetect_single_column_header_only(self):
+        self.add_job("txt-tunnel")
+        (self.root / "in/raw.txt").write_bytes(b"opaque content")
+        target = self.root / "file_metadata.csv"
+        result = self.execute()
+        self.assertEqual(result["metadata"][0]["status"], "success")
+        self.assertEqual(self.read_csv(target)[1], ["MENSAL", "raw.txt", "opaque_content", "String", "1", "0"])
+
+    def test_txt_explicit_fields_without_header(self):
+        self.add_job("txt-tunnel")
+        (self.root / "in/raw.txt").write_bytes(b"001|abc\n002|\n")
+        self.cfg["metadata-builder"][0]["txt_formats"] = [{"file_pattern": "**/*.txt", "encoding": "utf-8", "delimiter": "|", "has_header": False, "fields": ["COD", "Texto"]}]
+        self.assertEqual(self.execute()["status"], "success")
+        rows = self.read_csv(self.root / "file_metadata.csv")
+        self.assertEqual(rows[-1][-1], "1")
+
+    def test_recursive_metadata_all_unchanged_and_root(self):
+        self.add_job()
+        self.source()
+        mapping = self.root / "out/MAPPINGS/nested"
+        mapping.mkdir(parents=True)
+        (mapping / "mapping.csv").write_text("Code,Flag,Date\n001,0,2026-01-01\n002,1,2026-01-02\n", encoding="utf-8")
+        (self.root / "out/root.csv").write_text("A\nfoo\n", encoding="utf-8")
+        self.execute()
+        before = (self.root / "file_metadata.csv").read_bytes()
+        self.assertEqual(self.execute()["skipped"], 1)
+        self.assertEqual((self.root / "file_metadata.csv").read_bytes(), before)
+        rows = self.read_csv(self.root / "file_metadata.csv")
+        self.assertEqual(rows[0], COLUMNS)
+        self.assertIn(["MAPPINGS/nested", "mapping.csv", "Code", "Integer", "1", "0"], rows)
+        self.assertIn(["MAPPINGS/nested", "mapping.csv", "Flag", "Boolean", "2", "0"], rows)
+        self.assertIn([".", "root.csv", "A", "String", "1", "0"], rows)
+        self.assertTrue(any(row[2:4] == ["mes_ref", "String"] for row in rows[1:]))
+
+    def test_metadata_full_scan_nullable_and_overrides(self):
+        self.add_job()
+        self.source(content="Codigo;Valor\n001;1\n002;2\n003;\n")
+        self.cfg["metadata-builder"][0]["overrides"] = [{"file_pattern": "**/BASE*.csv", "columns": {"Valor": {"type": "String", "nullable": True}}}]
+        self.assertEqual(self.execute()["status"], "success")
+        self.assertTrue(any(row[2:] == ["Valor", "String", "2", "1"] for row in self.read_csv(self.root / "file_metadata.csv")))
+
+    def test_metadata_override_invalid_blocks_publication(self):
+        self.add_job()
+        self.source()
+        self.cfg["metadata-builder"][0]["overrides"] = [{"file_pattern": "**/*.csv", "columns": {"Codigo": {"type": "Integer"}}}]
+        self.assertEqual(self.execute()["metadata"][0]["status"], "failed")
+
+    def test_metadata_notebook_detection_and_configured_output(self):
+        job = self.cfg["metadata-builder"][0]
+        job.update(source_path="Mensal", final_path="catalogo", output_filename="fechamento.csv",
+                   schema_name="Mensal", recursive=False, extensions=[".txt"], output_encoding="utf-8-sig")
+        root = self.root / "Mensal"
+        (root / "sub").mkdir(parents=True)
+        (root / "sub/ignorado.txt").write_text("A\n1\n")
+        (root / "ignorado.csv").write_text("A\n1\n")
+        (root / "memoria.TXT").write_bytes(
+            'Descrição/A;Ativo?;Montante (R$);Dia;Código\r\n'
+            'ação;0;1,50;2026-08-01;001\r\n'
+            ';1;2,75;2026-08-31;002\r\n'.encode("cp1252"))
+        with patch("pre_ingesta.metadata.CHUNK_ROWS", 1):
+            result = self.execute()
+        self.assertEqual(result["metadata"][0]["status"], "success", result["failures"])
+        output = self.root / "catalogo/fechamento.csv"
+        self.assertTrue(output.read_bytes().startswith(b"\xef\xbb\xbf"))
+        with output.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream))
+        self.assertEqual(rows[0], COLUMNS)
+        self.assertTrue(all(row[:2] == ["Mensal", "memoria.TXT"] for row in rows[1:]))
+        self.assertEqual([row[2:] for row in rows[1:]], [
+            ["DescricaoA", "String", "1", "1"], ["Ativo", "Boolean", "2", "0"],
+            ["Montante_R", "Float", "3", "0"], ["Dia", "DateTime", "4", "0"],
+            ["Codigo", "Integer", "5", "0"]])
+
+    def test_metadata_partial_excludes_unconfirmed_publication(self):
+        self.add_job(source_path="in/BASE_202601.csv")
+        self.source()
+        self.assertEqual(self.execute()["status"], "success")
+        self.add_job(id="balancete_bre", source_path="in/BRE_202601.csv")
+        self.source("BRE_202601.csv")
+        self.add_job("txt-tunnel", id="memoria", source_path="in/nota.txt")
+        self.source("nota.txt", "Nome;Valor\nnota;3\n")
+        self.add_job("xlsx-to-csv", id="rvne", source_path="in/*.xlsx")
+        self.workbook(sheets={"RVNE": [["Valor"], ["=1+1"]]})
+        self.add_job("mdb-to-csv", id="fip", source_path="in/*.mdb")
+        self.source("FIP_202603.mdb", "mock")
+        out = self.root / "out/MENSAL"
+        (out / "externo.csv").write_text("A\n1\n")
+        real_replace = os.replace
+
+        def fail_second_table(source, target):
+            if Path(target).name.endswith("__MOV_RAMOS.csv"):
+                raise PermissionError("publicação interrompida")
+            return real_replace(source, target)
+
+        with patch("pre_ingesta.orchestrator.os.replace", side_effect=fail_second_table):
+            result = self.execute(mdb_backend=FakeMdb())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["skipped"], 1)
+        self.assertTrue((out / "FIP_202603__GRUPO_RAMOS.csv").exists())
+        meta = result["metadata"][0]
+        self.assertEqual((meta["status"], meta["files"]), ("partial", 3), result["failures"])
+        self.assertEqual({row[1] for row in self.read_csv(meta["path"])[1:]},
+                         {"BASE_202601.csv", "BRE_202601.csv", "nota.txt"})
+        recovered = self.execute(mdb_backend=FakeMdb())
+        self.assertEqual(recovered["metadata"][0]["status"], "partial")
+        self.assertEqual(recovered["metadata"][0]["files"], 5)
+        self.workbook(sheets={"RVNE": [["Valor"], [2]]})
+        complete = self.execute(mdb_backend=FakeMdb())
+        self.assertEqual(complete["status"], "success", complete["failures"])
+        self.assertEqual(complete["metadata"][0]["status"], "success")
+        self.assertEqual(complete["metadata"][0]["files"], 7)
+
+    def test_failure_preserves_previous_output_and_success(self):
+        self.add_job()
+        source = self.source()
+        self.execute()
+        target = self.root / "out/MENSAL/BASE_202601.csv"
+        old, old_metadata = target.read_bytes(), (self.root / "file_metadata.csv").read_bytes()
+        success = next(iter(self.history().values()))["last_success"]
+        source.write_bytes(b"A;B\n1;2;3\n")
+        self.assertEqual(self.execute()["status"], "failed")
+        self.assertEqual(target.read_bytes(), old)
+        self.assertEqual((self.root / "file_metadata.csv").read_bytes(), old_metadata)
+        entry = next(iter(self.history().values()))
+        self.assertEqual(entry["last_success"], success)
+        self.assertEqual(entry["last_attempt"]["status"], "failed")
+        self.assertEqual(self.execute()["status"], "failed")
+
+    def test_decode_error_not_suppressed(self):
+        self.add_job(encoding="utf-8")
+        self.source()
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("decode", result["failures"][0]["error"])
+
+    def test_malformed_quote_rejected(self):
+        self.add_job()
+        self.source(content='A;B\n"not closed;xx\n')
+        self.assertEqual(self.execute()["status"], "failed")
+
+    def test_source_changed_during_read(self):
+        self.add_job()
+        source = self.source()
+        from pre_ingesta.converters import prepare as real_prepare
+
+        def changed(*args, **kwargs):
+            output = real_prepare(*args, **kwargs)
+            source.write_bytes(source.read_bytes() + b"002;NA;0\n")
+            return output
+
+        with patch("pre_ingesta.orchestrator.prepare", side_effect=changed):
+            result = self.execute()
+        self.assertIn("alterada durante", result["failures"][0]["error"])
+        self.assertFalse(list((self.root / "out").rglob("*.csv")))
+
+    def test_publish_failure_recovery_and_retry(self):
+        self.add_job("xlsx-to-csv")
+        self.workbook()
+        from pre_ingesta.orchestrator import os as orch_os
+        original_replace = orch_os.replace
+
+        def broken_replace(src, dst):
+            if str(dst).endswith("__SINISTROS.csv"):
+                raise OSError("simulated publication failure")
+            return original_replace(src, dst)
+
+        with patch("pre_ingesta.orchestrator.os.replace", side_effect=broken_replace):
+            result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        entry = next(iter(self.history().values()))
+        self.assertNotIn("last_success", entry)
+        self.assertTrue(entry["pending_publication"])
+        self.assertTrue(list((self.root / "out").rglob("recovery.json")))
+        result = self.execute()
+        self.assertEqual(result["status"], "success")
+        self.assertNotIn("pending_publication", next(iter(self.history().values())))
+
+    def test_overlapping_jobs_detected_before_publication(self):
+        self.add_job()
+        self.add_job(id="second", final_path="out/OTHER")
+        self.source()
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(list((self.root / "out").rglob("*.csv")))
+
+    def test_different_sources_same_destination(self):
+        self.add_job(source_path="in/*.csv")
+        self.add_job(id="second", source_path="other/*.csv")
+        source = self.source()
+        (self.root / "other").mkdir()
+        (self.root / "other" / source.name).write_bytes(source.read_bytes())
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(list((self.root / "out").rglob("*.csv")))
+
+    def test_preexisting_unowned_destination_rejected(self):
+        self.add_job()
+        self.source()
+        destination = self.root / "out/MENSAL"
+        destination.mkdir(parents=True)
+        target = destination / "BASE_202601.csv"
+        target.write_bytes(b"prior")
+        self.assertEqual(self.execute()["status"], "failed")
+        self.assertEqual(target.read_bytes(), b"prior")
+
+    def test_renamed_job_reports_previous_id_without_adopting_output(self):
+        job = self.add_job(id="balancete")
+        self.source()
+        self.execute()
+        target = self.root / "out/MENSAL/BASE_202601.csv"
+        previous = target.read_bytes()
+        job["id"] = "balancete_BRA"
+        result = self.execute()
+        self.assertTrue(any("mantenha o ID anterior 'balancete'" in f["error"] for f in result["failures"]))
+        self.assertEqual(target.read_bytes(), previous)
+
+    def test_discovery_excludes_temp_metadata_and_outputs(self):
+        self.add_job("xlsx-to-csv")
+        self.workbook()
+        self.workbook("~$TEMP_202601.xlsx")
+        (self.root / "in/.preingesta-stage-x").mkdir()
+        self.workbook(".preingesta-stage-x/TEMP_202601.xlsx")
+        result = self.execute()
+        self.assertEqual(result["found"], 1)
+        self.assertEqual(result["status"], "success")
+
+    def test_continue_on_error_and_fail_fast(self):
+        self.add_job()
+        self.add_job("txt-tunnel", id="txt", final_path="other_output")
+        self.source("INVALID.csv")
+        (self.root / "in/valid.txt").write_bytes(b"a")
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual((self.root / "other_output/valid.txt").read_bytes(), b"a")
+        self.cfg["settings"]["continue_on_error"] = False
+        (self.root / "other_output/valid.txt").unlink()
+        self.execute()
+        self.assertFalse((self.root / "other_output/valid.txt").exists())
+
+    def test_corrupt_history_is_not_replaced(self):
+        path = self.root / "state"
+        path.mkdir()
+        (path / "history.json").write_bytes(b"{corrupt")
+        with self.assertRaisesRegex(ValueError, "Histórico corrompido"):
+            self.execute()
+        self.assertEqual((path / "history.json").read_bytes(), b"{corrupt")
+
+    def test_lock_prevents_concurrent_run_and_releases_on_exception(self):
+        self.add_job()
+        self.source()
+        target = self.root / "out/MENSAL/.preingesta-run.lock"
+        with locks([target], "test"):
+            with self.assertRaisesRegex(RuntimeError, "concorrente"):
+                self.execute()
+        self.assertEqual(self.execute()["status"], "success")
+
+    def test_relative_paths_independent_of_cwd(self):
+        self.add_job()
+        self.source()
+        cwd = Path.cwd()
+        try:
+            os.chdir(tempfile.gettempdir())
+            self.assertEqual(self.execute()["status"], "success")
+        finally:
+            os.chdir(cwd)
+
+    def test_empty_pattern_warning(self):
+        self.add_job()
+        self.cfg["metadata-builder"] = []
+        result = self.execute()
+        self.assertEqual(result["status"], "warning")
+        self.assertTrue(result["warnings"])
+
+    def test_mdb_mock_contract_star_and_missing(self):
+        job = self.add_job("mdb-to-csv")
+        self.source("FIP_202603.mdb", "mock")
+        result = self.execute(mdb_backend=FakeMdb())
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(len(result["outputs"]), 2)
+        self.assertEqual(self.read_csv(result["outputs"][0])[1], ["001", "123.4567890123456789", "FIP_202603.mdb", "202603"])
+        job["tabs"] = ["MISSING"]
+        result = self.execute(mdb_backend=FakeMdb())
+        self.assertIn("inexistentes", result["failures"][0]["error"])
+
+    def test_mdb_selection_uses_access_table_spelling(self):
+        self.add_job("mdb-to-csv", tabs=["valorescacred1"])
+        self.source("FIP_202603.mdb", "mock")
+        result = self.execute(mdb_backend=FakeMdb(tables=["ValoresCACred1", "Outra"]))
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual([Path(p).name for p in result["outputs"]], ["FIP_202603__ValoresCACred1.csv"])
+
+    def test_mdb_mock_incomplete_not_success(self):
+        self.add_job("mdb-to-csv")
+        self.source("FIP_202603.mdb", "mock")
+        result = self.execute(mdb_backend=FakeMdb(incomplete=True))
+        self.assertEqual(result["status"], "failed")
+        self.assertNotIn("last_success", next(iter(self.history().values())))
+        self.assertFalse(list((self.root / "out").rglob("*.csv")))
+
+    def test_mdb_subprocess_error_is_propagated(self):
+        if os.name != "nt":
+            self.skipTest("Verificação da invocação Windows")
+        self.add_job("mdb-to-csv")
+        source = self.source("FIP_202603.mdb", "mock")
+        self.config_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        job = load_config(self.config_path)["mdb-to-csv"][0]
+        with patch("pre_ingesta.converters.subprocess.run") as invoke:
+            invoke.return_value.returncode = 1
+            invoke.return_value.stderr = "provider unavailable x86"
+            with self.assertRaisesRegex(RuntimeError, "provider unavailable"):
+                MdbBackend().inspect(source, job, self.root)
+            args = invoke.call_args.args[0]
+            self.assertIn("-File", args)
+            self.assertNotIn("-Command", args)
+
+    def test_configuration_validation_before_any_outputs(self):
+        job = self.add_job()
+        self.source()
+        cases = [({"output_encoding": "utf-8-sig"}, {}), ({"output_delimiter": ";"}, {}),
+                 ({}, {"delimiter": "xx"}), ({}, {"encoding": "not-an-encoding"}),
+                 ({}, {"have_mes_ref": "true"}), ({}, {"mes_ref_regex": "[0-9]{6}"})]
+        cases.extend(({"mes_ref": value}, {}) for value in [202608, None, "", "20268", "202600", "202613"])
+        cases.extend(({}, {"prefix": value}) for value in [42, "../", "pasta\\", "C:", "nome*", "x\n"])
+        for settings, changes in cases:
+            with self.subTest(settings=settings, changes=changes):
+                old_settings, old_job = dict(self.cfg["settings"]), dict(job)
+                self.cfg["settings"].update(settings)
+                job.update(changes)
+                with self.assertRaises((ValueError, TypeError)):
+                    self.execute()
+                self.assertFalse((self.root / "out").exists())
+                self.cfg["settings"] = old_settings
+                job.clear()
+                job.update(old_job)
+
+    def test_invalid_tabs_and_duplicate_ids(self):
+        job = self.add_job("xlsx-to-csv", tabs=["*", "A"])
+        with self.assertRaisesRegex(ValueError, "tabs"):
+            self.execute()
+        job["tabs"] = ["*"]
+        self.add_job(id="job")
+        with self.assertRaisesRegex(ValueError, "id duplicado"):
+            self.execute()
+
+    def test_source_destination_equivalence(self):
+        self.add_job(final_path="in")
+        self.source()
+        result = self.execute()
+        self.assertIn("equivalentes", result["failures"][0]["error"])
+
+    def test_previous_metadata_filename_is_always_excluded(self):
+        self.add_job()
+        self.source()
+        job = self.cfg["metadata-builder"][0]
+        job["final_path"] = "out/generated"
+        self.assertEqual(self.execute()["status"], "success")
+        job["output_filename"] = "renamed_metadata.csv"
+        result = self.execute()
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["metadata"][0]["files"], 1)
+
+    def test_removed_source_is_reported_as_orphan(self):
+        self.add_job()
+        source = self.source()
+        self.execute()
+        source.rename(self.root / "archived_source.csv")
+        result = self.execute()
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(any("sem origem/job ativo" in f["error"] for f in result["failures"]))
+
+    def test_configuration_rejects_invalid_json_and_duplicate_keys(self):
+        for payload in ('{"settings":{}, "settings":{}}', '{"settings":{"continue_on_error":NaN}}', '{"settings":{},}'):
+            self.config_path.write_text(payload, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(self.config_path)
+
+    def test_independent_metadata_scope_can_complete_after_failure(self):
+        self.add_job()
+        self.source("INVALID.csv")
+        good_scope = self.root / "independent"
+        good_scope.mkdir()
+        (good_scope / "valid.csv").write_text("A\ntext\n", encoding="utf-8")
+        self.cfg["metadata-builder"].append({"id": "independent", "source_path": "independent", "final_path": ".", "output_filename": "independent_metadata.csv"})
+        result = self.execute()
+        self.assertEqual([m["status"] for m in result["metadata"]], ["failed", "success"])
+
+    def test_metadata_input_mutation_preserves_previous(self):
+        self.add_job()
+        self.source()
+        self.execute()
+        target = self.root / "file_metadata.csv"
+        previous = target.read_bytes()
+        from pre_ingesta.metadata import inspect_file as original_inspect
+
+        def changed(path, *args, **kwargs):
+            yield from original_inspect(path, *args, **kwargs)
+            path.write_bytes(path.read_bytes() + b"002,NA,0,BASE_202601.csv,202601\n")
+
+        with patch("pre_ingesta.metadata.inspect_file", side_effect=changed):
+            result = self.execute()
+        self.assertEqual(result["metadata"][0]["status"], "failed")
+        self.assertEqual(target.read_bytes(), previous)
+
+
+@unittest.skipUnless(os.environ.get("PREINGESTA_TEST_MDB"), "Integração MDB pendente: forneça fixture sintética PREINGESTA_TEST_MDB e driver Windows")
+class MdbIntegration(unittest.TestCase):
+    def test_real_windows_provider(self):
+        """Opt-in: fixture própria, pequena, não produtiva. Nunca roda por padrão."""
+        source = Path(os.environ["PREINGESTA_TEST_MDB"]).resolve()
+        architecture = os.environ.get("PREINGESTA_TEST_MDB_ARCH", "x86")
+        job = {"mdb_architecture": architecture, "mdb_providers": ["Microsoft.Jet.OLEDB.4.0", "Microsoft.ACE.OLEDB.12.0", "Microsoft.ACE.OLEDB.16.0"]}
+        with tempfile.TemporaryDirectory() as scratch:
+            backend = MdbBackend()
+            tables = backend.inspect(source, job, scratch)
+            self.assertTrue(tables)
+            self.assertFalse(any(t.startswith("MSys") for t in tables))
+            extracted = backend.extract(source, job, tables, scratch)
+            self.assertEqual(set(extracted), set(tables))
+            headers = {}
+            for name, path in extracted.items():
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    headers[name] = next(csv.reader(stream))
+                    self.assertTrue(headers[name])
+            schema = backend.extract(source, job, tables, scratch, headers_only=True)
+            for name, path in schema.items():
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    self.assertEqual(list(csv.reader(stream)), [headers[name]])
+
+
+if __name__ == "__main__":
+    unittest.main()

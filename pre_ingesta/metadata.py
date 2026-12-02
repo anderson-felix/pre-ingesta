@@ -1,0 +1,233 @@
+"""Gerador do notebook metadata-builder, com parâmetros do job e leitura em blocos."""
+
+import csv
+import fnmatch
+import os
+import re
+import unicodedata
+import warnings
+from datetime import datetime
+
+import chardet
+import pandas as pd
+
+from .common import canonical, fingerprint
+from .discovery import excluded
+from .paths import absolute_path
+
+COLUMNS = ["TableSchemaOrPath", "TableOrFileName", "ColumnName", "DataType", "OrdinalPosition", "IsNullable"]
+INTEGER = re.compile(r"[+-]?(?:0|[1-9][0-9]*)\Z")
+NUMBER = re.compile(r"[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?\Z")
+BOOLEANOS = {"true", "false", "1", "0", "yes", "no", "sim", "não", "nao"}
+CHUNK_ROWS = 50_000
+
+
+def limpar_nome_coluna(texto):
+    texto = unicodedata.normalize("NFKD", str(texto)).encode("ascii", "ignore").decode("ascii")
+    texto = re.sub(r"[^a-zA-Z0-9_]", "", texto.replace(" ", "_").replace("-", "_"))
+    return re.sub(r"_+", "_", texto).strip("_")
+
+
+def detectar_encoding(filepath, sample_bytes):
+    with filepath.open("rb") as stream:
+        return chardet.detect(stream.read(sample_bytes))["encoding"] or "utf-8"
+
+
+def detectar_separador(filepath, encoding):
+    with filepath.open(encoding=encoding, errors="ignore", newline="") as stream:
+        sample = stream.read(4096)
+    try:
+        return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+    except csv.Error:
+        return ","
+
+
+def validate_override(name, values, rule):
+    dtype = rule.get("type")
+    if dtype in (None, "String"):
+        return
+    for value in values:
+        if dtype == "Boolean":
+            valid = value.lower() in BOOLEANOS
+        elif dtype == "Integer":
+            valid = INTEGER.fullmatch(value) and -(2**31) <= int(value) < 2**31
+        elif dtype == "Float":
+            mantissa = value.lstrip("+-").lower().split("e")[0]
+            valid = NUMBER.fullmatch(value) and len(re.sub(r"[^0-9]", "", mantissa)) <= 15
+        else:
+            try:
+                if rule.get("date_format"):
+                    datetime.strptime(value, rule["date_format"])
+                elif not ISO_DATE.fullmatch(value):
+                    raise ValueError
+                else:
+                    datetime.fromisoformat(value.replace("Z", "+00:00"))
+                valid = True
+            except ValueError:
+                valid = False
+        if not valid:
+            raise ValueError(f"Valor incompatível com override {name}={dtype}: {value!r}")
+
+
+class ColumnEvidence:
+    """Aplica os testes da série do notebook a todos os blocos da mesma coluna."""
+
+    def __init__(self, name, rule):
+        self.name, self.rule = name, rule
+        self.nullable = False
+        self.first_value = None
+        self.possible = {"Boolean", "Integer", "Float", "DateTime"}
+
+    def add(self, serie):
+        self.nullable |= bool(serie.isna().any() or serie.eq("").any())
+        values = serie[serie.notna() & serie.ne("")]
+        if values.empty:
+            return
+        if self.rule.get("type"):
+            validate_override(self.name, values, self.rule)
+            return
+        if "Boolean" in self.possible and not values.str.lower().isin(BOOLEANOS).all():
+            self.possible.discard("Boolean")
+        if "Integer" in self.possible:
+            try:
+                values.astype(int)
+            except (ValueError, OverflowError):
+                self.possible.discard("Integer")
+        if "Float" in self.possible:
+            try:
+                values.str.replace(",", ".", regex=False).astype(float)
+            except (ValueError, OverflowError):
+                self.possible.discard("Float")
+        if "DateTime" in self.possible:
+            # O pandas infere o formato a partir do primeiro valor da coluna inteira.
+            dates = values if self.first_value is None else pd.concat([pd.Series([self.first_value]), values])
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Could not infer format", category=UserWarning)
+                    pd.to_datetime(dates, format=self.rule.get("date_format"))
+            except (ValueError, OverflowError):
+                self.possible.discard("DateTime")
+        if self.first_value is None:
+            self.first_value = values.iloc[0]
+
+    def result(self):
+        if self.rule.get("nullable") is False and self.nullable:
+            raise ValueError(f"Coluna {self.name} tem valores vazios mas nullable=false")
+        if "type" in self.rule:
+            dtype = self.rule["type"]
+        elif self.first_value is None:
+            dtype = "String"
+        else:
+            dtype = next((t for t in ("Boolean", "Integer", "Float", "DateTime") if t in self.possible), "String")
+        nullable = self.rule.get("nullable", self.nullable)
+        return dtype, int(nullable)
+
+
+def file_rules(job, relative, headers, control_columns):
+    rules = {}
+    for override in job["overrides"]:
+        if fnmatch.fnmatchcase(relative, override["file_pattern"]):
+            for name, rule in override["columns"].items():
+                if name not in headers:
+                    raise ValueError(f"Override de coluna inexistente: {relative}: {name}")
+                if name in rules:
+                    raise ValueError(f"Overrides sobrepostos para {relative}: {name}")
+                rules[name] = rule
+    if control_columns:
+        for name in control_columns:
+            if name in headers:
+                if name in rules and rules[name].get("type", "String") != "String":
+                    raise ValueError(f"Coluna de controle exige tipo String: {name}")
+                rules[name] = {"type": "String"} | rules.get(name, {})
+    return rules
+
+
+def processar_arquivo(path, relative, schema, job, converted, fmt, **read_options):
+    if fmt and not fmt["has_header"]:
+        read_options.update(header=None, names=fmt["fields"])
+    evidence = None
+    with pd.read_csv(path, dtype=str, keep_default_na=False, chunksize=CHUNK_ROWS, **read_options) as chunks:
+        for frame in chunks:
+            if evidence is None:
+                if fmt and "fields" in fmt and list(frame.columns) != fmt["fields"]:
+                    raise ValueError(f"Cabeçalho TXT não corresponde a fields: {relative}")
+                headers = [limpar_nome_coluna(col) for col in frame.columns]
+                rules = file_rules(job, relative, headers, converted)
+                evidence = [ColumnEvidence(h, rules.get(h, {})) for h in headers]
+            for item, (_, serie) in zip(evidence, frame.items()):
+                item.add(serie)
+    records = []
+    for ordinal, item in enumerate(evidence or [], 1):
+        dtype, nullable = item.result()
+        records.append([schema, path.name, item.name, dtype, ordinal, nullable])
+    return records
+
+
+def inspect_file(path, root, job, converted):
+    relative = path.relative_to(root).as_posix()
+    schema = job.get("schema_name", path.parent.relative_to(root).as_posix())
+    if path.suffix.lower() == ".txt":
+        matches = [f for f in job["txt_formats"] if fnmatch.fnmatchcase(relative, f["file_pattern"])]
+        if len(matches) > 1:
+            raise ValueError(f"Mais de um txt_formats compatível: {relative}")
+        if matches:
+            fmt = matches[0]
+            if converted is not None:
+                fmt = fmt | {"has_header": True}
+            return processar_arquivo(path, relative, schema, job, converted, fmt,
+                                     sep=fmt["delimiter"], encoding=fmt["encoding"])
+
+    detected = detectar_encoding(path, job["sample_bytes"])
+    sep = detectar_separador(path, detected)
+    encodings = ["utf-8", "utf-8-sig", "cp1252", "latin-1", detected]
+    if detected.upper().startswith(("UTF-16", "UTF-32")):
+        encodings.insert(0, detected)
+    for enc in dict.fromkeys(encodings):
+        try:
+            return processar_arquivo(path, relative, schema, job, converted, None, encoding=enc, sep=sep)
+        except UnicodeDecodeError:
+            continue
+    return processar_arquivo(path, relative, schema, job, converted, None, encoding=detected,
+                             encoding_errors="replace", sep=sep)
+
+
+def scope_files(root, config, job, eligible):
+    if not root.is_dir():
+        raise ValueError(f"Raiz dos metadados não existe: {root}")
+    candidates = root.rglob("*") if job["recursive"] else root.iterdir()
+    return sorted((p for p in candidates if p.suffix.lower() in job["extensions"]
+                   and not p.stem.startswith("FileMetadata") and (eligible is None or canonical(p) in eligible)
+                   and p.is_file() and not excluded(p, config)), key=canonical)
+
+
+def build(job, config, temp, converted_paths, confirmed, partial):
+    root = absolute_path(job["source_path"])
+    eligible = confirmed if partial else None
+    files = scope_files(root, config, job, eligible)
+    before = {canonical(p): fingerprint(p) for p in files}
+    records, unreadable = {}, []
+    for path in files:
+        key = canonical(path)
+        try:
+            records[key] = list(inspect_file(path, root, job, converted_paths.get(key)))
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, OSError) as exc:
+            unreadable.append(f"{path}: {exc}")
+    if partial or unreadable:
+        records = {key: rows for key, rows in records.items() if key in confirmed}
+        if any(before[key] != confirmed[key] for key in records):
+            raise ValueError("Arquivo alterado após a confirmação da publicação; versão anterior preservada")
+    rows = [row for file_rows in records.values() for row in file_rows]
+    if not rows:
+        reason = "Nenhum CSV/TXT legível com publicação confirmada" if partial or unreadable else "Nenhum CSV/TXT final encontrado"
+        raise ValueError(f"{reason} em {root}" + ("; " + "; ".join(unreadable) if unreadable else ""))
+    settings = config["settings"]
+    with open(temp, "w", encoding=job.get("output_encoding", settings["output_encoding"]), newline="") as stream:
+        pd.DataFrame(rows, columns=COLUMNS).to_csv(stream, index=False, sep=settings["output_delimiter"])
+        stream.flush()
+        os.fsync(stream.fileno())
+    after_files = scope_files(root, config, job, eligible)
+    if before != {canonical(p): fingerprint(p) for p in after_files}:
+        raise ValueError("Arquivos finais mudaram durante a leitura dos metadados; versão anterior preservada")
+    return {"status": "partial" if partial or unreadable else "success", "files": len(records),
+            "columns": len(rows), "unreadable": unreadable}

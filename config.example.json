@@ -1,0 +1,89 @@
+{
+  "settings": {
+    "mes_ref": "202601",
+    "history_path": "./examples/state/processing_history.json",
+    "log_path": "./examples/logs",
+    "output_encoding": "utf-8",
+    "output_delimiter": ",",
+    "source_filename_column": "nome_arquivo",
+    "mes_ref_column": "mes_ref",
+    "continue_on_error": true
+  },
+  "csv-encoding-conversor": [
+    {
+      "id": "balancete",
+      "prefix": "",
+      "source_path": "./examples/inbox/balancete.csv",
+      "final_path": "./examples/output/FILES/MENSAL",
+      "encoding": "windows-1252",
+      "delimiter": ";",
+      "have_mes_ref": true
+    }
+  ],
+  "mdb-to-csv": [],
+  "xlsx-to-csv": [
+    {
+      "id": "rvne_ibnr",
+      "prefix": "",
+      "source_path": "./examples/inbox/RVNE_IBNR.xlsx",
+      "final_path": "./examples/output/FILES/MENSAL",
+      "tabs": [
+        "BASE_PREMIOS",
+        "BASE_SINISTROS"
+      ],
+      "have_mes_ref": true,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "grupo_ramos_susep",
+      "prefix": "",
+      "source_path": "./examples/inbox/GRUPO_RAMOS_SUSEP.xlsx",
+      "final_path": "./examples/output/FILES/MAPPINGS",
+      "tabs": [
+        "*"
+      ],
+      "have_mes_ref": false
+    }
+  ],
+  "txt-tunnel": [
+    {
+      "id": "memoria_calculo",
+      "prefix": "",
+      "source_path": "./examples/inbox/Memoria_calculo_emitidas_*.txt",
+      "final_path": "./examples/output/FILES/MENSAL"
+    }
+  ],
+  "metadata-builder": [
+    {
+      "id": "metadata_self_ingesta",
+      "prefix": "",
+      "source_path": "./examples/output/FILES",
+      "final_path": "./examples/output",
+      "output_filename": "file_metadata.csv",
+      "txt_formats": [
+        {
+          "file_pattern": "MENSAL/*.txt",
+          "encoding": "windows-1252",
+          "delimiter": ";",
+          "has_header": true
+        }
+      ],
+      "overrides": [
+        {
+          "file_pattern": "MENSAL/balancete_*.csv",
+          "columns": {
+            "Codigo": {
+              "type": "String",
+              "nullable": false
+            },
+            "Valor": {
+              "type": "String",
+              "nullable": false
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

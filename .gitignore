@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+logs/
+state/
+examples/inbox/
+examples/output/
+.preingesta-*/
+*.lock

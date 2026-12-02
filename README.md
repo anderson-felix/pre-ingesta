@@ -1,0 +1,281 @@
+# Pré-ingestão local para Databricks
+
+O ponto de execução é **index.ipynb**; os parâmetros operacionais ficam em **config.json**. O fluxo prepara arquivos **antes** da ingestão. Não usa Spark, cluster Databricks, serviços externos nem banco de dados. Os quatro notebooks originais permanecem intactos em `etl_pre_ingesta/`, exclusivamente como referência.
+
+## Instalação e execução
+
+Requer Python **3.10 ou superior** (validado aqui com Python 3.12.14 em Windows). No PowerShell, na raiz que contém este README:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-notebook.txt
+.\.venv\Scripts\python.exe -m ipykernel install --user --name pre-ingesta --display-name "Pré-ingestão"
+.\.venv\Scripts\python.exe -m jupyterlab index.ipynb
+```
+
+Selecione o kernel **Pré-ingestão** e execute as duas células Python. Inicie o Jupyter na raiz do projeto ou numa subpasta: o notebook procura o `config.json` mais próximo entre o diretório atual e seus ancestrais. Todos os caminhos da configuração são resolvidos relativamente à **pasta do JSON**, independentemente do diretório de execução. Se o launcher `py` não estiver instalado, use o caminho de um Python instalado.
+
+O `config.json` é a configuração operacional e atualmente aponta para o compartilhamento de rede. Revise os destinos antes de executar o notebook. O exemplo sintético foi separado em **config.example.json** para que os testes não utilizem a configuração operacional. Para demonstrar o fluxo sem sobrescrever seu JSON:
+
+```powershell
+.\.venv\Scripts\python.exe examples/generate_demo.py
+.\.venv\Scripts\python.exe -m pre_ingesta config.example.json
+```
+
+O exemplo usa apenas `examples/inbox` e `examples/output`. `generate_demo.py` cria CSV Windows-1252, dois XLSX e um TXT **sintéticos**, sem executar o fluxo. MDB fica vazio no exemplo para não exigir um driver Access no primeiro uso. Os testes copiam essa configuração para um diretório temporário e não executam a configuração de rede.
+
+Para execução agendada por terminal, a mesma implementação está disponível sem Jupyter:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pre_ingesta config.json
+```
+
+O terminal retorna código 1 se o resumo contiver falhas; erros globais também propagam exceção. O notebook exibe o resumo completo e levanta erro quando há falhas. Avisos, inclusive ausência de entradas, produzem `status=warning`, nunca sucesso integral sem explicação. Não há instalação de pacotes nem alteração de parâmetros dentro do notebook.
+
+## Organização
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `index.ipynb` | Localizar configuração e chamar `run` |
+| `pre_ingesta/config.py` | JSON estrito e validação de tipos, caminhos e opções |
+| `pre_ingesta/discovery.py` | Descoberta determinística e exclusões |
+| `pre_ingesta/history.py` | Último sucesso, última tentativa, assinaturas e intenção de publicação |
+| `pre_ingesta/common.py` | Cabeçalhos, CSV, competência, fingerprints, escrita segura e locks |
+| `pre_ingesta/converters.py` | Conversores CSV, Excel, MDB e túnel TXT |
+| `pre_ingesta/extract_mdb.ps1` | Extração OLEDB e exportação de cada tabela com Windows PowerShell |
+| `pre_ingesta/metadata.py` | Leitura completa em streaming, inferência e contrato de metadados |
+| `pre_ingesta/orchestrator.py` | Preflight global, execução, publicação, logs e resumo |
+| `tests/` | Testes sintéticos, contrato PowerShell e integração MDB optativa |
+
+## Configuração
+
+O JSON não aceita comentários, vírgulas finais, chaves duplicadas, `NaN`, campos desconhecidos ou IDs repetidos. IDs devem ser estáveis e únicos **entre todas as seções**. Seções ausentes ou vazias são aceitas. A validação de configuração acontece antes de criar arquivos de saída, histórico ou logs.
+
+`settings` define os parâmetros globais. Os CSVs de dados usam **UTF-8 sem BOM e vírgula**. O arquivo de metadados pode usar UTF-8 com BOM por meio de `metadata-builder[].output_encoding`. Os nomes de colunas reservadas devem estar normalizados e ser distintos. A opção `continue_on_error=true` permite continuar após falhas e publicar o catálogo parcial. O valor `false` interrompe o fluxo após o primeiro erro.
+
+Cada job de conversão exige `id`, `source_path` e `final_path`. CSV, XLSX e MDB exigem também `have_mes_ref`. Para CSV, `encoding` e `delimiter` descrevem a **entrada**, não a saída. `source_path` aceita arquivo, glob (`*`, `?`, classes e `**` recursivo) ou pasta (busca recursiva filtrada por extensão). Um glob que corresponda somente a diretórios deve usar `/**/*` para selecionar seus arquivos. Ordenação e deduplicação são feitas pelo caminho completo normalizado.
+
+Em Windows, caminhos de unidade e UNC são preservados, sem conversão manual de separadores. Exemplos de strings JSON: `"C:\\Dados\\Entrada\\*.csv"`, `"\\\\servidor\\share\\Entrada\\*.csv"` ou `"//servidor/share/Entrada/*.csv"`. Compartilhamentos precisam estar acessíveis à conta que executa o processo; agendadores podem não enxergar unidades mapeadas interativamente. Em outro sistema, configure os caminhos montados desse ambiente; caminhos Windows não são reinterpretados como relativos. Nenhuma autenticação de rede é feita pela aplicação.
+
+Uma única barra inicial após decodificar o JSON (`\servidor\share`) não é UNC: é um caminho enraizado sem unidade. Esse formato, assim como `C:pasta`, é rejeitado para evitar resolução no lugar errado. O prefixo longo Windows `\\?\C:\...` ou `\\?\UNC\servidor\share\...` é aceito; o `?` desse prefixo não conta como glob. Um curinga real no destino continua proibido e a mensagem de erro identifica seção, ID e caminho.
+
+Na configuração operacional, o MDB `FIP_BRA_202608_30092026.mdb` usa a regex `^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$` para obter **202608**. O job de metadados lê os CSV e TXT diretamente em `Mensal` e usa `Mensal` como schema.
+
+Origem e destino equivalentes são rejeitados. Arquivos temporários do Excel (`~$`), diretórios/arquivos `.preingesta-*`, arquivos `.tmp`, `.lock`, `.partial`, `.staging`, logs, histórico, metadados atuais e anteriormente registrados e todas as pastas de saída dos conversores são excluídos da descoberta de fontes. Pastas de logs e histórico devem ficar fora dos destinos de dados. Mantenha diretórios de entrada separados dos finais.
+
+Padrões sobrepostos para a mesma origem, nomes derivados em colisão, destinos pertencentes a outra origem e arquivos de destino preexistentes sem dono no histórico produzem erro antes da publicação. A verificação é conservadora: conflitos de destino/padrões bloqueiam publicação na pasta afetada. Para uma migração inicial, mova os arquivos antigos para uma quarentena **fora dos escopos ativos**, em vez de apagar o histórico ou permitir sobrescrita indiscriminada.
+
+### Seleção e nomes
+
+Cada job aceita `prefix`. O texto é concatenado literalmente ao nome final, inclusive o separador que você escolher. Com `"prefix": "BRA_"`, o arquivo `Base_RVNE_202608.xlsx` gera, para a aba `PREMIOS`, a saída `BRA_Base_RVNE_202608__PREMIOS.csv`. A busca da origem e a coluna `nome_arquivo` usam o nome original. No catálogo, `TableOrFileName` contém o nome publicado. Para prefixar o próprio catálogo, preencha `prefix` no job `metadata-builder`.
+
+O valor vazio ou omitido mantém os nomes existentes. Ao mudar o prefixo de uma origem já publicada, arquive as saídas com o nome anterior fora do escopo de ingestão antes de reprocessar essa origem.
+
+Excel e MDB usam `tabs: ["BASE_PREMIOS", "BASE_SINISTROS"]` ou `tabs: ["*"]`. Por conveniência, `tabs: "*"` também é aceito. Não se pode combinar `*` com nomes explícitos ou repetir nomes. A seleção de abas Excel exige a capitalização original. No MDB, a seleção aceita diferenças de maiúsculas e minúsculas e usa o nome da tabela do Access na saída. Um nome inexistente mostra a lista disponível. Para MDB, `*` seleciona somente tabelas do tipo `TABLE`, excluindo nomes de sistema `MSys`, `USys` e `~`.
+
+| Fonte | Saída |
+|---|---|
+| `balancete_202601.csv` | `balancete_202601.csv` |
+| `RVNE_IBNR_202602.xlsx`, aba `BASE_PREMIOS` | `RVNE_IBNR_202602__BASE_PREMIOS.csv` |
+| `FIP_SUSEP_202603.mdb`, tabela `GRUPO_RAMOS` | `FIP_SUSEP_202603__GRUPO_RAMOS.csv` |
+| `Memoria_calculo_emitidas_202601.txt` | Mesmo nome original |
+
+Caracteres inválidos em nomes Windows de abas/tabelas são substituídos por `_`; espaços/pontos finais são removidos. Colisões após essa sanitização, inclusive capitalização, são rejeitadas. Competência e identificadores do nome-base original são preservados. Se o filesystem rejeitar comprimento ou outra particularidade do nome, a conversão/publicação falha com erro, sem sucesso silencioso.
+
+### Cabeçalhos e colunas de controle
+
+CSV, Excel e MDB usam **uma única normalização**: remover acentos, trocar sequências não alfanuméricas por `_`, remover `_` das extremidades e preservar capitalização. Nomes vazios recebem `coluna_<posição>`. Duplicatas, inclusive diferenças apenas de capitalização, recebem sufixos numéricos determinísticos, evitando colisões com outros nomes originais (`A, A, A_2` vira `A, A_3, A_2`). O mapeamento posicional é salvo no histórico e no evento de publicação do log. Um cabeçalho totalmente vazio/inutilizável é erro; não se tenta adivinhar outra linha de cabeçalho.
+
+Cada linha convertida recebe, ao final, `nome_arquivo` (nome original completo, com extensão e sem caminho) e, quando habilitado, `mes_ref`. Em Excel/MDB, a origem é o XLSX/MDB, nunca o CSV derivado. Colunas reservadas já existentes são validadas **em todas as linhas**, reutilizadas e movidas ao final; dados incompatíveis, duplicatas reservadas ou capitalização conflitante provocam erro. Valores vazios não substituem o valor esperado. Com `have_mes_ref=false`, não se exige competência, não se cria a coluna e uma coluna de negócio existente é preservada.
+
+O CSV é processado com `csv.reader`, `strict=True`, sem inferência de tipos, em streaming. Quoting, aspas e campos multilinha são preservados semanticamente pelo parser/escritor. Acentos, `NA`, `NULL`, zeros à esquerda e precisão textual permanecem intactos. Campos ausentes/excedentes, linhas vazias estruturais, aspas inválidas detectadas pelo parser e erros de decoding abortam a fonte antes da publicação. Não há fallback com `ignore` ou `replace`.
+
+### Competência
+
+Defina `"mes_ref": "202608"` em `settings`. Use seis dígitos no formato `YYYYMM`, com mês de `01` a `12`. Nos jobs com `"have_mes_ref": true`, informe o nome-base em `source_path`. O fluxo acrescenta `_YYYYMM` antes da extensão no momento da busca.
+
+| Nome em `source_path` | Arquivo procurado para `202608` |
+|---|---|
+| `LA_BRA_BALANCETE_MOV_RAMO_RC.csv` | `LA_BRA_BALANCETE_MOV_RAMO_RC_202608.csv` |
+| `Base_RVNE.xlsx` | `Base_RVNE_202608.xlsx` |
+| `FIP_BRA_{mes_ref}_????????.mdb` | `FIP_BRA_202608_` seguido da data de oito dígitos e de `.mdb` |
+
+Para o próximo fechamento, altere apenas `settings.mes_ref` nos fluxos que usam a competência global. Caminhos antigos com sufixo `_YYYYMM` também são aceitos e esse sufixo é substituído na busca. Em pastas ou globs, somente arquivos da competência selecionada são processados. Cada CSV convertido registra a competência do arquivo na coluna de controle configurada.
+
+Se a competência estiver no meio do nome, use `{mes_ref}` nessa posição e configure `mes_ref_regex` para extrair o mês do nome real. No FIP, a expressão `^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$` permite que a data final varie entre fechamentos.
+
+Jobs com `have_mes_ref=false` usam a busca original. No túnel TXT, a opção mensal é facultativa. Quando a origem existe, o túnel copia o arquivo byte a byte. Configurações anteriores que omitem `settings.mes_ref` continuam extraindo a competência dos nomes encontrados, pelo sufixo ou pela regex do job.
+
+Quando falta a origem de um job com `have_mes_ref=true`, o fluxo procura na pasta de origem outro arquivo compatível com o padrão do job. A busca começa no mês anterior mais recente e, se necessário, segue pelos meses posteriores em ordem crescente. O primeiro arquivo com cabeçalho utilizável fornece as colunas. Por exemplo, se a competência for `202608` e só existir `Balancete_202607.csv`, o fluxo publica `Balancete_202608.csv` com o cabeçalho e zero registros. O prefixo configurado também se aplica. O log registra o caminho do modelo em `header_template` e a contagem em `record_count`.
+
+Excel e Access geram um CSV por aba ou tabela selecionada. Em nomes como `FIP_BRA_{mes_ref}_????????.mdb`, o nome provisório conserva a data adicional do modelo. Quando chega o arquivo real, a próxima execução publica os dados e retira as saídas provisórias que passaram a ter outro nome, depois de verificar que continuam contendo apenas o cabeçalho gerado. Uma publicação real já confirmada para a competência é preservada se sua origem for posteriormente removida.
+
+O catálogo inclui as saídas vazias. Para TXT mensal declarado como `has_header=false` em `txt_formats`, o cabeçalho vem de `fields`. Se a pasta não tiver nenhum arquivo de outra competência compatível, o job registra um aviso e não gera uma saída sem colunas conhecidas.
+
+### Excel
+
+O conversor usa `pandas.ExcelFile` e `pandas.read_excel` com o motor openpyxl para carregar cada aba selecionada do XLSX. O openpyxl também lê as células para aplicar a política de fórmulas do job. A largura inclui as colunas com dados em qualquer linha. Quando falta um título na primeira linha, a coluna recebe o nome posicional do fluxo, como `coluna_3`. Para processar um arquivo `.xls`, salve-o primeiro como `.xlsx`.
+
+`formula_policy`:
+
+- `"reject"` (padrão): qualquer fórmula nas linhas selecionadas é erro.
+- `"cached"`: usa o valor armazenado no XLSX; fórmula sem cache é erro. **A biblioteca não recalcula fórmulas** nem consegue provar que o cache está atualizado. Recalcule e salve no Excel antes de exportar. Fórmulas em cabeçalhos são sempre rejeitadas.
+
+Texto permanece texto, inclusive códigos com zeros à esquerda e os literais `NA` e `NULL`. Células vazias viram campos vazios, booleanos viram `true`/`false` e datas/horas nativas usam ISO. Números usam a representação entregue pela biblioteca. **Precisão ou zeros já perdidos em células numéricas não podem ser recuperados**. Formatação visual monetária não é aplicada automaticamente.
+
+Para identificadores numéricos cuja largura é conhecida, pode-se declarar `"column_formats": {"Codigo": "000000"}`. Chaves são cabeçalhos **originais**, a regra se aplica a cada aba selecionada e exige que a coluna exista em cada uma delas; use jobs separados quando as estruturas diferirem. A máscara só preenche inteiros não negativos com zeros à esquerda; não trunca valores nem recupera dígitos perdidos. Valores textuais são preservados. Outros formatos são rejeitados. Para valores monetários exatos, prefira células textuais na origem e override `String` nos metadados.
+
+Uma aba apenas com cabeçalho gera CSV válido com zero registros. Uma aba sem cabeçalho utilizável falha. Linhas Excel totalmente vazias são ignoradas. Células com erro Excel falham, em vez de exportar silenciosamente um resultado incompleto.
+
+### MDB em Windows
+
+Acrescente ao array `mdb-to-csv`, por exemplo:
+
+```json
+{
+  "id": "fip_susep",
+  "source_path": "./examples/inbox/FIP_SUSEP_*.mdb",
+  "final_path": "./examples/output/FILES/MENSAL",
+  "tabs": ["GRUPO_RAMOS", "MOV_RAMOS"],
+  "have_mes_ref": true,
+  "mdb_architecture": "x86",
+  "mdb_providers": ["Microsoft.Jet.OLEDB.4.0", "Microsoft.ACE.OLEDB.12.0", "Microsoft.ACE.OLEDB.16.0"]
+}
+```
+
+As duas opções adicionais são necessárias para selecionar **a arquitetura do processo que carrega OLEDB** e os provedores a tentar. O padrão é Windows PowerShell x86 e a lista acima. Para ACE 64 bits, use `mdb_architecture: "x64"` e, preferencialmente, só os provedores ACE instalados. Um ACE x64 não atende ao processo PowerShell x86. O Python pode ser x64 enquanto o subprocesso PowerShell é x86.
+
+O backend localiza o Windows PowerShell em SysWOW64/System32 (ou Sysnative quando necessário), verifica sua existência e confirma `[IntPtr]::Size` no processo filho. Antes de extrair, tenta abrir a conexão **somente para leitura** com os provedores configurados nessa arquitetura. A indisponibilidade mostra arquitetura/provedores e erro de conexão, orientando instalar o Jet/ACE compatível ou ajustar a configuração. Não instala drivers nem altera políticas persistentes do sistema. A chamada usa `-ExecutionPolicy Bypass` apenas no processo filho para permitir o script local fornecido.
+
+Caminhos e seleções passam por um arquivo JSON. O extrator verifica cada tabela no schema do Access, lê uma tabela por vez com `OleDbDataAdapter.Fill` e grava o CSV intermediário com `Export-Csv`. Decimais usam ponto, datas usam ISO e tabelas vazias produzem apenas o cabeçalho. Como no notebook original, o PowerShell representa campos binários preenchidos pelo texto `System.Byte[]`. O conteúdo dos bytes fica no MDB. O escritor Python aplica os nomes de colunas e a competência configurados antes da publicação. Uma falha em qualquer tabela selecionada interrompe a publicação daquela origem.
+
+O fluxo foi validado em Windows PowerShell x86 com um MDB sintético e o provedor Jet 4.0. A validação cobriu seleção por nome, campo binário, tabela vazia, colunas de controle e repetição incremental.
+
+### TXT
+
+`txt-tunnel` copia os bytes sem mudar encoding, cabeçalho, delimitador ou quebras de linha e sem adicionar colunas. Usa o mesmo histórico, staging e verificação da origem. Interpretar o TXT para metadados é uma etapa distinta: o arquivo final continua intacto, mesmo se essa interpretação falhar.
+
+## Histórico e reprocessamento
+
+O JSON versionado (`version=1`) mantém entradas por hash de processador, ID do job e caminho completo normalizado da origem. A identidade efetiva inclui também a assinatura da configuração e a seleção registrada. Há `last_success`, `last_attempt` e, durante publicação, `pending_publication`. São registrados run ID, processador/versão, origem/nome, `st_mtime_ns` sem arredondamento, bytes, configuração efetiva/assinatura, UTC, status, erro, saídas, aba/tabela, mapeamentos de cabeçalho e contagem de linhas quando disponível (TXT usa `null`).
+
+Para UNC, a comparação de caminhos é lexical: normaliza caminho absoluto/capitalização sem consultar `Path.resolve()` no servidor. Isso evita que a resolução física de saídas ainda inexistentes provoque WinError 59 no preflight. `\\servidor\share\...` e `\\?\UNC\servidor\share\...` têm a mesma identidade, mas o prefixo de I/O é preservado. Entradas antigas são reindexadas pela origem/processador/ID registrados, mantendo o último sucesso; identidades duplicadas conflitantes exigem conciliação explícita. Use o mesmo nome de servidor/share em todas as configurações: aliases, DFS e links internos de UNC não são resolvidos pela comparação. Links locais continuam sendo resolvidos. Leituras, atributos e publicação reais ainda podem falhar por problemas de rede; esses erros não são ignorados.
+
+A assinatura abrange o job completo (incluindo destino, encoding, delimitador, tabs, regex, políticas de Excel/MDB) e o contrato de saída. A versão de cada conversor fica em `PROCESSOR_VERSIONS` no arquivo `common.py`. Uma mudança de versão reprocessa as origens daquele conversor. Os metadados são regenerados sobre o escopo completo em toda execução válida.
+
+Uma fonte é ignorada somente quando modificação em nanossegundos, tamanho, assinatura, seleção efetiva e presença/fingerprint das saídas correspondem ao último sucesso. Origem nova, modificação diferente, configuração/versão diferente, saída ausente/modificada ou publicação pendente causam processamento. Falhas não apagam o último sucesso. Uma versão sem sucesso válido é tentada novamente. Para `*`, as abas/tabelas são enumeradas novamente e sua lista efetiva é registrada. Não se calcula hash integral dos arquivos; a precisão real do timestamp depende do filesystem.
+
+Ao trocar `settings.mes_ref`, as saídas concluídas de outros meses do mesmo job podem continuar no destino e participar do catálogo completo. Publicações pendentes ainda exigem recuperação. Se uma mudança retirar saídas da seleção de abas/tabelas ou alterar o destino, a existência das saídas anteriores bloqueia a fonte. Saídas de fontes/jobs removidos também são reportadas como órfãs. Para retirá-las do escopo, mova-as para quarentena fora dos diretórios consumidos.
+
+## Publicação, concorrência e recuperação
+
+1. Validar configuração, obter locks e carregar o histórico (corrupção é erro; nunca é substituída por histórico vazio).
+2. Descobrir fontes, validar competências/seletores e detectar destinos em conflito antes de publicar dados.
+3. Preparar todas as saídas de **uma fonte** em `.preingesta-stage-*` no filesystem do destino. Só publicar após concluir todas e comparar modificação/tamanho da origem antes/depois da leitura. Uma falha nessa fase preserva os destinos anteriores.
+4. Persistir a intenção no histórico e o `recovery.json`, substituir cada arquivo com `os.replace`, registrar o conjunto publicado e confirmar o sucesso no histórico. Sucessos são persistidos fonte a fonte, com JSON temporário, flush/fsync e substituição.
+5. Gerar o catálogo após os conversores. Quando há falhas no escopo e `continue_on_error=true`, publicar metadados parciais dos arquivos confirmados. Mudanças no conjunto ou nos atributos dos arquivos durante a leitura bloqueiam a atualização.
+
+**Substituições de vários arquivos não são uma transação atômica.** Em filesystem que suporte substituição atômica, cada arquivo individual é substituído atomicamente. O comportamento e a durabilidade em compartilhamentos de rede dependem do servidor/filesystem. O consumidor deve executar **após** um resumo sem falhas/metadados publicados; não deve ingerir enquanto a preparação está em andamento. Em falha durante publicação, alguns destinos podem conter a nova versão e outros a anterior: não use esse conjunto até recuperar.
+
+Se a publicação ou confirmação falhar, não há sucesso daquela tentativa. O staging é preservado com manifesto dos destinos e substituições concluídas, e o histórico mantém a intenção pendente. Corrija a causa (permissão, espaço, arquivo aberto), interrompa o consumidor e execute novamente a **mesma configuração** para reconstruir/publicar o conjunto completo. Uma publicação pendente força nova tentativa. Depois do sucesso, estágios antigos preservados podem ser arquivados/removidos manualmente; são ignorados pelo fluxo e pelos metadados. Não mova apenas parte do conjunto para a área ativa nem edite manualmente `last_success`.
+
+Há lock exclusivo do host, do histórico, de cada destino e das pastas existentes dos escopos de metadados. Os locks compartilhados usam criação exclusiva de arquivo; todos os executores devem usar este fluxo e, entre máquinas, o mesmo histórico/configuração e os mesmos caminhos compartilhados. Alterações externas e consumidores não participam dos locks; a verificação de atributos detecta alterações observáveis durante a leitura, sem pretender eliminar a possibilidade de alguém modificar um arquivo depois dela. Não crie concorrência com configurações divergentes de escopos hierárquicos nem altere a topologia dos diretórios durante uma execução.
+
+Uma queda abrupta pode deixar `.preingesta-run.lock`, `<history_path>.lock` e, no diretório temporário do sistema, `.preingesta-host.lock`. O erro mostra o caminho; o conteúdo tem PID, run ID e UTC. **Confirme que a execução acabou em todas as máquinas antes de remover um lock residual**. Um histórico corrompido deve ser recuperado a partir de backup/inspeção; apagar o arquivo perde a propriedade dos destinos e não é estratégia de recuperação. Nenhuma fonte é apagada ou modificada pelo fluxo.
+
+## Metadados e contrato da self-ingesta
+
+Cada job lê `source_path` e grava `final_path/output_filename`. No `config.json` operacional, `recursive: false` limita a busca aos arquivos diretamente na pasta, `extensions` seleciona CSV e TXT e `schema_name` define o valor de `TableSchemaOrPath`. O gerador usa `chardet` nos primeiros `sample_bytes` bytes (50.000 por padrão) e `csv.Sniffer` para detectar vírgula, ponto e vírgula, tabulação ou barra vertical. O notebook usa vírgula como fallback. Arquivos temporários, metadados e diretórios de staging ficam fora do catálogo.
+
+Um catálogo completo pode incluir arquivos externos da pasta. Se houver falhas no escopo, o catálogo parcial inclui exclusivamente as saídas das fontes publicadas com sucesso ou revalidadas como atualizadas nesta execução. Tabelas de uma publicação MDB interrompida ficam fora do conjunto, mesmo quando um CSV já chegou ao destino. O resumo indica `metadata[].status = "partial"`. Quando nenhum arquivo confirmado é legível, o gerador preserva o catálogo anterior e registra a falha. Com `continue_on_error=false`, uma falha interrompe o fluxo antes dos metadados.
+
+As **seis colunas e sua ordem** permanecem:
+
+```text
+TableSchemaOrPath,TableOrFileName,ColumnName,DataType,OrdinalPosition,IsNullable
+```
+
+Quando o job omite `schema_name`, o schema é o caminho relativo da pasta, com `.` para a raiz. `TableOrFileName` contém o nome real e `OrdinalPosition` começa em 1. O gerador remove acentos e caracteres especiais dos cabeçalhos e troca espaços e hífens por underscores. O job operacional usa `output_encoding: "utf-8-sig"`, como o notebook. Ao omitir essa opção no job, vale `settings.output_encoding`.
+
+`txt_formats` é opcional. Uma declaração correspondente tem precedência sobre a detecção automática. Duas declarações para o mesmo arquivo geram erro. O padrão é comparado ao caminho relativo com `/` usando `fnmatchcase`.
+
+```json
+"txt_formats": [
+  {
+    "file_pattern": "MENSAL/*.txt",
+    "encoding": "windows-1252",
+    "delimiter": ";",
+    "has_header": true
+  },
+  {
+    "file_pattern": "MAPPINGS/dados_sem_header.txt",
+    "encoding": "utf-8",
+    "delimiter": "|",
+    "has_header": false,
+    "fields": ["Codigo", "Descricao"]
+  }
+]
+```
+
+Com `has_header=true`, `fields` é opcional e, se declarado, deve corresponder ao cabeçalho. Com `false`, `fields` é obrigatório e a primeira linha contém dados. Na detecção automática, a primeira linha fornece os títulos.
+
+### Tipos e nulabilidade
+
+O pandas lê cada arquivo em blocos e verifica todas as linhas. A inferência segue a ordem do notebook. Palavras booleanas e valores `0/1` podem formar uma coluna `Boolean`. Em seguida o gerador tenta `Integer`, `Float` (inclusive com vírgula decimal) e `DateTime`. Os demais valores ficam como `String`. Uma coluna com apenas códigos numéricos pode receber um tipo numérico mesmo com zeros iniciais. Um override `String` permite explicitar seu uso como identificador.
+
+`IsNullable` vale 1 se houver campo vazio ou nulo em alguma linha. Uma tabela com apenas cabeçalho recebe `String` e `IsNullable=0`. Os literais `NA` e `NULL` permanecem texto. O fluxo mantém como `String` as colunas de controle que ele acrescentou.
+
+Overrides usam os nomes **finais exatos** das colunas e o mesmo casamento relativo de `file_pattern`:
+
+```json
+"overrides": [
+  {
+    "file_pattern": "MENSAL/arquivo_*.csv",
+    "columns": {
+      "Conta": {"type": "String", "nullable": false},
+      "Valor": {"type": "String"},
+      "Data": {"type": "DateTime", "date_format": "%d/%m/%Y", "nullable": true}
+    }
+  }
+]
+```
+
+Tipos declarados são validados contra todos os valores preenchidos. A opção `nullable=false` rejeita vazios. Coluna inexistente, regras sobrepostas e override numérico de uma coluna de controle produzem erro. Cada job de metadados informa seu próprio resultado no resumo.
+
+## Logs e resumo
+
+`logs/<run_id>.jsonl` contém UTC, execução, job, origem, etapa, mensagem e detalhes (saídas, mapeamentos, contagens e falhas). `logs/<run_id>.summary.json` e o notebook mostram encontrados, primeiros processamentos, reprocessamentos e motivos, ignorados, falhas, saídas, situação de cada job de metadados e caminhos do histórico/logs. Configuração/lock/histórico inválido falham imediatamente com exceção clara; não tentam continuar com um estado desconhecido.
+
+Falhas incluem `operation`, `exception_type`, `winerror` e `error_path`. No preflight, `inspect_sheets_or_tables` identifica a inspeção do conteúdo, `validate_output_paths` identifica a verificação de destinos e `history_and_output_attributes` identifica a consulta de saídas existentes. Um catálogo parcial preserva no resumo as falhas de conversão e de publicação que o motivaram.
+
+Se o log do CSV mostrar todo o cabeçalho com vírgulas como uma única coluna, confirme `delimiter: ","` na configuração usada pela execução. Mantenha o **mesmo ID** do último sucesso: a mudança de delimitador invalida a assinatura e reprocessa a origem sem apagar o histórico. Renomear o ID (`balancete` para `balancete_BRA`, por exemplo) não transfere automaticamente a propriedade da saída. Jobs BRA/BRE com o mesmo nome-base e a mesma pasta final colidem; configure nomes de origem corretos ou destinos distintos. Não remova arquivos/histórico para contornar essas verificações.
+
+## Diagnóstico confirmado dos notebooks originais
+
+| Notebook | Evidências no código e correção |
+|---|---|
+| `csv-encoding-conversor` | `limpar_cabecalho` usa `split`; `converter_encoding_csv` grava diretamente no destino e copia as demais linhas, mantendo delimitador; não cria origem/competência. Agora usa parser real, normalização única, colunas de controle e staging. |
+| `mdb-to-csv` | `mes_ano` só aparece na mensagem; `TABELAS_ALVO` fixa BRA/BRE; ternário assume BRE; nomes são `tabela_unidade`; caminho SysWOW64 fixo; mensagem final de sucesso é incondicional; faltas de tabela não falham. Agora há seleção configurável, nomes com origem, verificação de arquitetura/provedor, manifesto completo e falhas propagadas. |
+| `xlsx-to-csv` | O fluxo reutiliza `ExcelFile` e `read_excel` do notebook, aplica as opções do job às abas e publica os dados com as colunas de controle. |
+| `metadata-builder` | O estágio final reutiliza detecção de encoding e separador, limpeza de nomes, tipos e nulabilidade do notebook. As pastas, o schema, as extensões, o tamanho da amostra e o arquivo de saída vêm do JSON. |
+
+## Testes executados e limites verificados
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Na revisão do preflight UNC foram executados **70 testes: 69 aprovados, 1 integração MDB ignorada**. A regressão simula WinError 59 na resolução de saídas UNC inexistentes, planeja um XLSX sintético e um MDB mockado e verifica que erros reais ao consultar atributos continuam sendo falhas. Também cobre migração da identidade UNC, reprocessamento do CSV anteriormente lido com delimitador errado e rejeição de troca de ID sobre uma saída já registrada. Todos os dados de teste ficam em diretórios temporários; nenhum fluxo foi executado contra pastas produtivas. A configuração operacional passou por validação estática, sem acessar a rede; isso não comprova existência/permissão dos caminhos, encoding/estrutura reais ou disponibilidade de Jet/ACE. O teste de entrega executou sequencialmente o código das duas células do notebook, com demo/configuração de exemplo copiados para diretório temporário, e confirmou a primeira execução e a repetição incremental. Não foi validada a interface gráfica do Jupyter nem uma instalação limpa dos requirements.
+
+Cobertura: Windows-1252/ponto e vírgula para UTF-8/vírgula sem BOM; acentos/aspas/multiline; zeros/textos/precisão; colunas reservadas; competências e regex legado; seleção `*`/nomes ausentes; abas vazias/fórmulas; normalização/colisões; histórico incremental/versão/configuração/saída removida; falha parcial; alteração de origem; TXT idêntico; metadados recursivos/imutáveis/overrides/nulabilidade/mudança durante leitura; preservação de versões anteriores; publicação interrompida e nova tentativa; lock; histórico corrompido; padrões vazios e isolamento de escopos.
+
+Para habilitar **somente com fixture MDB sintética própria**:
+
+```powershell
+$env:PREINGESTA_TEST_MDB = 'C:\Fixtures\teste_sintetico.mdb'
+$env:PREINGESTA_TEST_MDB_ARCH = 'x86'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+A fixture deve conter ao menos uma tabela de usuário; o teste só lê o MDB e exporta para diretório temporário. Não use arquivo produtivo. A execução no compartilhamento de produção e a aceitação pelo sistema consumidor de self-ingesta precisam ser validadas nesse ambiente.
