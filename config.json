@@ -11,8 +11,16 @@
   },
   "csv-encoding-conversor": [
     {
-      "id": "balancete_BRA",
-      "prefix": "",
+      "id": "BRA_base_contratos_np",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\CSV\\BASE_CONTRATOS_NP.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "encoding": "windows-1252",
+      "prefix": "BRA_",
+      "delimiter": ",",
+      "have_mes_ref": true
+    },
+    {
+      "id": "BRA_balancete",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\PeopleSoft\\LA_BRA_BALANCETE_MOV_RAMO_RC.csv",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
       "encoding": "windows-1252",
@@ -20,63 +28,300 @@
       "have_mes_ref": true
     },
     {
-      "id": "balancete_BRE",
-      "prefix": "",
+      "id": "BRA_memoria_calculo_emitidas",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\GEPRO\\Memória de Calculo Emitidas\\06513_Memoria_Calculo_Emitidas.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "have_mes_ref": true,
+      "prefix": "BRA_",
+      "delimiter": ";",
+      "encoding": "windows-1252"
+    },
+    {
+      "id": "BRA_gepro_base_sinistros",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\GEPRO\\Base Sinistros\\Fluxo Mov. PSL e PDR Congênere.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "have_mes_ref": true,
+      "prefix": "BRA_",
+      "mes_ref_separator": " ",
+      "delimiter": ";",
+      "encoding": "windows-1252"
+    },
+    {
+      "id": "BRE_balancete",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\PeopleSoft\\LA_BRE_BALANCETE_MOV_RAMO_RC.csv",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
       "encoding": "windows-1252",
+      "delimiter": ",",
+      "have_mes_ref": true
+    },
+    {
+      "id": "BRE_base_sinistros_mf",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\CSV\\MF_SINISTROS.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "encoding": "auto",
+      "prefix": "BRE_",
+      "delimiter": ",",
+      "have_mes_ref": true
+    },
+    {
+      "id": "BRE_base_sinistros_mensal",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\CSV\\BASE_SINISTROS_MENSAL.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "encoding": "auto",
+      "prefix": "BRE_",
       "delimiter": ",",
       "have_mes_ref": true
     }
   ],
   "mdb-to-csv": [
     {
-      "id": "fip_susep",
-      "prefix": "",
+      "id": "BRA_fip_susep",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\FIP\\FIP_BRA_{mes_ref}_????????.mdb",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
       "tabs": [
-        "*"
-      ],
+        "RessegSUSEP",
+        "ValoresMovRamos",
+        "ValoresDistRegRamo",
+        "ValoresCACred1",
+        "ValoresCACred2",
+        "ValoresCAcred1Ress",
+        "Valoresprovtec",
+        "ValoresBalanDemon",
+        "ContratosResseguroPremios",
+        "ValoresTiposContrRsg",
+        "ContratosResseguro"
+    ],
+      "prefix": "BRA_",
       "have_mes_ref": true,
       "mes_ref_regex": "^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$"
+    },
+    {
+      "id": "BRE_fip_susep",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\FIP\\FIP BRE_{mes_ref}_????????.mdb",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": [
+        "RessegSUSEP",
+        "ValoresResMovGrupos",
+        "VALORESCACRED1",
+        "VALORESCACRED2",
+        "Valoresprovtec",
+        "ValoresCAcred1Ress",
+        "ValoresBalanDemon"
+    ],
+      "prefix": "BRE_",
+      "have_mes_ref": true,
+      "mes_ref_regex": "^FIP BRE_(?P<mes_ref>[0-9]{6})_[0-9]{8}$"
     }
   ],
   "xlsx-to-csv": [
     {
-      "id": "rvne_ibnr",
-      "prefix": "",
+      "id": "BRA_rvne",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\Excel\\RVNE\\Base_RVNE.xlsx",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
-      "tabs": [
-        "*"
-      ],
+      "tabs": ["BRA_PREMIOS"],
       "have_mes_ref": true,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_ibnr",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\Excel\\IBNR\\Base_IBNR.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["BRA_SINISTROS_ATUARIAL", "BRA_SINISTROS_MANUAL"],
+      "have_mes_ref": true,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_cmr",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\Excel\\CMR\\Base_CMR.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["CMR"],
+      "prefix": "BRA_",
+      "have_mes_ref": true,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_limite_retencao",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\Excel\\Limite_Retencao\\Base_Limite_Retencao.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["BRA_LIMITE_RETENCAO"],
+      "have_mes_ref": true,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_Mappings",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\MAPPINGS.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["GRUPO_RAMO_SUSEP", "NOME_CIA", "SUCURSAL", "CMPID"],
+      "prefix": "BRA_MAPPINGS_",
+      "have_mes_ref": false,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_Mapping_FIP",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\MAPPING_FIP.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["CR_SUBSCRICAO_BRA", "CR_OPERACIONAL_BRA", "Fator_Risco_Credito_BRA"],
+      "have_mes_ref": false,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_Mapping_Balancesheet",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\Mapping_Balancesheet.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["Mapping_Balancesheet", "Mapping_MBM"],
+      "prefix": "BRA_",
+      "have_mes_ref": false,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_MAP_NOME_GRUPO_RAMOS",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\NOME_GRUPO_RAMOS.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["RESERVING_CLASS_APOLICE", "CAT_LOSSES", "OUTLIERS", "GRUPO_RAMO_MIGRACAO", "RESERVING_CLASS_CONTRATO"],
+      "prefix": "BRA_MAP_",
+      "have_mes_ref": false,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_JOURNAL_LINE_DESC",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\Journal Line Description.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["Journal Line Description"],
+      "prefix": "BRA_",
+      "have_mes_ref": false,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRA_BASE_PTAX",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\BASE_PTAX.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["PTAX"],
+      "prefix": "BRA_",
+      "have_mes_ref": false,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_rvne",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\Excel\\RVNE\\BRE_RVNE.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["BRE_RVNE"],
+      "have_mes_ref": true,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_ibnr",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\Excel\\IBNR\\BRE_IBNR.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["BRE_SINISTROS_ATUARIAL"],
+      "have_mes_ref": true,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_cmr",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\Excel\\CMR\\Base_CMR.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["CMR"],
+      "prefix": "BRE_",
+      "have_mes_ref": true,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_limite_retencao",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\Excel\\Limite_Retencao\\Base_Limite_Retencao.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "tabs": ["BRE_LIMITE_RETENCAO"],
+      "have_mes_ref": true,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_Mappings",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\MAPPINGS\\MAPPINGS.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["GRUPO_RAMO_SUSEP", "NOME_CIA", "SUCURSAL", "CMPID"],
+      "prefix": "BRE_MAPPINGS_",
+      "have_mes_ref": false,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_Mapping_FIP",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\MAPPINGS\\MAPPING_FIP.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["CR_SUBSCRICAO_BRE", "CR_OPERACIONAL_BRE", "Fator_Risco_Credito_BRE"],
+      "have_mes_ref": false,
+      "formula_policy": "reject",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_Mapping_Balancesheet",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\MAPPINGS\\Mapping_Balancesheet.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["Mapping_Balancesheet_BRE", "Mapping_MBM"],
+      "prefix": "BRE_",
+      "have_mes_ref": false,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_MAP_NOME_GRUPO_RAMOS",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\MAPPINGS\\MAP_NOME_GRUPO_RAMOS_BRE.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["RESERVING_CLASS_APOLICE", "CAT_LOSSES", "OUTLIERS", "GRUPO_RAMO_MIGRACAO", "RESERVING_CLASS_CONTRATO"],
+      "prefix": "BRE_MAP_",
+      "have_mes_ref": false,
+      "formula_policy": "cached",
+      "column_formats": {}
+    },
+    {
+      "id": "BRE_MAP_DATA_AVISO_SAPIENS",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\MAPPINGS\\MAP_DATA_AVISO_SAPIENS.xlsx",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "tabs": ["Sheet1"],
+      "prefix": "BRE_MAP_DATA_AVISO_SAPIENS_",
+      "have_mes_ref": false,
       "formula_policy": "reject",
       "column_formats": {}
     }
   ],
   "txt-tunnel": [
     {
-      "id": "memoria_calculo",
-      "prefix": "",
-      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\GEPRO\\Memória de Calculo PPNG\\06513_Memoria_Calculo_PPNG_v2_202608.txt",
-      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal"
+      "id": "BRA_memoria_calculo_ppng",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\GEPRO\\Memória de Calculo PPNG\\06513_Memoria_Calculo_PPNG_v2.txt",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "have_mes_ref": true,
+      "prefix": "BRA_"
+    },
+    {
+      "id": "BRA_MAP_NOME_SEGURADO",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\MAP_NOME_SEGURADO.txt",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+      "have_mes_ref": true,
+      "prefix": "BRA_"
     }
   ],
   "metadata-builder": [
     {
       "id": "metadata_self_ingesta",
-      "prefix": "",
-      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
-      "final_path": ".",
-      "output_filename": "file_metadata.csv",
-      "schema_name": "Mensal",
-      "recursive": false,
-      "output_encoding": "utf-8-sig",
-      "extensions": [".csv", ".txt"],
-      "sample_bytes": 50000,
-      "overrides": []
+      "source_paths": [
+        "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+        "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings"
+      ],
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Self_Ingesta",
+      "output_filename": "file_metadata.csv"
     }
   ]
 }

@@ -5,7 +5,7 @@ import glob
 import re
 from pathlib import Path
 
-from .common import canonical, mes_ref, valid_mes_ref, within
+from .common import canonical, mes_ref, month_pattern, valid_mes_ref, within
 from .config import CONVERTERS
 from .paths import absolute_path, has_glob
 
@@ -35,12 +35,17 @@ def excluded(path, config, data_outputs=False):
 
 def _file_for_month(path, job, month):
     stem = path.stem
-    match = re.search(job.get("mes_ref_regex", r"_(?P<mes_ref>[0-9]{6})$"), stem)
+    separator = job.get("mes_ref_separator", "_")
+    match = re.search(month_pattern(job), stem)
     if match and valid_mes_ref(match.group("mes_ref")):
         start, end = match.span("mes_ref")
         stem = stem[:start] + month + stem[end:]
     else:
-        stem = stem.removesuffix("_") + "_" + month
+        # Aceita o caminho legado BASE_YYYYMM ao mudar o separador no JSON.
+        base, marker, old_month = stem.rpartition("_")
+        if separator != "_" and "mes_ref_regex" not in job and marker and valid_mes_ref(old_month):
+            stem = base
+        stem = stem.removesuffix(separator) + separator + month
     return path.with_name(stem + path.suffix)
 
 
@@ -51,6 +56,14 @@ def monthly_path(path, job, month):
     if has_glob(path.name):
         return path
     return _file_for_month(path, job, month)
+
+
+def _monthly_glob(path, job, month):
+    if has_glob(path.name):
+        return monthly_path(path, job, month)
+    # Só a competência pode virar curinga em um nome-base literal.
+    name = monthly_path(path, job, "{mes_ref}").name
+    return path.with_name(glob.escape(name).replace("{mes_ref}", month))
 
 
 def belongs_to_other_month(success, job, month):
@@ -74,10 +87,10 @@ def belongs_to_other_month(success, job, month):
     return canonical(source.parent) == canonical(pattern.parent) and fnmatch.fnmatch(source.name, pattern.name)
 
 
-def _matching_files(pattern, processor, *, recursive_directory=True):
+def _matching_files(pattern, processor, *, recursive_directory=True, literal=False):
     if pattern.is_dir():
         candidates = pattern.rglob("*") if recursive_directory else pattern.iterdir()
-    elif has_glob(pattern):
+    elif not literal and has_glob(pattern):
         candidates = (Path(p) for p in glob.iglob(str(pattern), recursive=True))
     else:
         candidates = [pattern]
@@ -88,11 +101,12 @@ def _matching_files(pattern, processor, *, recursive_directory=True):
 
 def discover(job, processor, config, *, warn=None):
     pattern = Path(job["source_path"])
+    literal = not has_glob(pattern)
     month = config["settings"].get("mes_ref") if job.get("have_mes_ref") else None
     if month and not pattern.is_dir():
-        pattern = monthly_path(pattern, job, month)
+        pattern = monthly_path(pattern, job, month) if literal else _monthly_glob(pattern, job, month)
     found = {}
-    for path in _matching_files(pattern, processor):
+    for path in _matching_files(pattern, processor, literal=literal):
         if month:
             try:
                 candidate_month = mes_ref(path, job)
@@ -114,11 +128,9 @@ def header_templates(job, processor, config, month):
     """Prefere o mês anterior mais recente e, na falta dele, o próximo disponível."""
     pattern = Path(job["source_path"])
     if not pattern.is_dir():
-        pattern = monthly_path(pattern, job, "??????")
+        pattern = _monthly_glob(pattern, job, "??????")
     choices = []
     for path in _matching_files(pattern, processor, recursive_directory=False):
-        if excluded(path, config, data_outputs=True):
-            continue
         if processor == "xlsx-to-csv" and path.suffix.lower() != ".xlsx":
             continue
         try:
@@ -126,6 +138,8 @@ def header_templates(job, processor, config, month):
         except ValueError:
             continue
         if ref == month:
+            continue
+        if excluded(path, config, data_outputs=True):
             continue
         expected = _file_for_month(path, job, month)
         choices.append(((ref > month, -int(ref) if ref < month else int(ref), canonical(path)), expected, path))

@@ -164,9 +164,15 @@ def processar_arquivo(path, relative, schema, job, converted, fmt, **read_option
     return records
 
 
+def catalog_path(path, root, job):
+    base = root.parent if len(job["source_paths"]) > 1 else root
+    return path.relative_to(base)
+
+
 def inspect_file(path, root, job, converted):
-    relative = path.relative_to(root).as_posix()
-    schema = job.get("schema_name", path.parent.relative_to(root).as_posix())
+    location = catalog_path(path, root, job)
+    relative = location.as_posix()
+    schema = job.get("schema_name", location.parent.as_posix())
     if path.suffix.lower() == ".txt":
         matches = [f for f in job["txt_formats"] if fnmatch.fnmatchcase(relative, f["file_pattern"])]
         if len(matches) > 1:
@@ -198,17 +204,29 @@ def scope_files(root, config, job, eligible):
     candidates = root.rglob("*") if job["recursive"] else root.iterdir()
     return sorted((p for p in candidates if p.suffix.lower() in job["extensions"]
                    and not p.stem.startswith("FileMetadata") and (eligible is None or canonical(p) in eligible)
-                   and p.is_file() and not excluded(p, config)), key=canonical)
+                   and p.is_file() and not excluded(p, config) and canonical(p) not in config.get("_legacy_data_paths", ())), key=canonical)
+
+
+def catalog_files(roots, config, job, eligible):
+    files = {}
+    for root in roots:
+        for path in scope_files(root, config, job, eligible):
+            files.setdefault(canonical(path), (path, root))
+    return files
+
+
+def catalog_roots(job):
+    # Uma raiz específica tem precedência quando as pastas se sobrepõem.
+    return sorted(map(absolute_path, job["source_paths"]), key=lambda p: -len(p.parts))
 
 
 def build(job, config, temp, converted_paths, confirmed, partial):
-    root = absolute_path(job["source_path"])
+    roots = catalog_roots(job)
     eligible = confirmed if partial else None
-    files = scope_files(root, config, job, eligible)
-    before = {canonical(p): fingerprint(p) for p in files}
+    files = catalog_files(roots, config, job, eligible)
+    before = {key: fingerprint(path) for key, (path, _) in files.items()}
     records, unreadable = {}, []
-    for path in files:
-        key = canonical(path)
+    for key, (path, root) in files.items():
         try:
             records[key] = list(inspect_file(path, root, job, converted_paths.get(key)))
         except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, OSError) as exc:
@@ -220,14 +238,14 @@ def build(job, config, temp, converted_paths, confirmed, partial):
     rows = [row for file_rows in records.values() for row in file_rows]
     if not rows:
         reason = "Nenhum CSV/TXT legível com publicação confirmada" if partial or unreadable else "Nenhum CSV/TXT final encontrado"
-        raise ValueError(f"{reason} em {root}" + ("; " + "; ".join(unreadable) if unreadable else ""))
+        raise ValueError(f"{reason} em {', '.join(map(str, roots))}" + ("; " + "; ".join(unreadable) if unreadable else ""))
     settings = config["settings"]
     with open(temp, "w", encoding=job.get("output_encoding", settings["output_encoding"]), newline="") as stream:
         pd.DataFrame(rows, columns=COLUMNS).to_csv(stream, index=False, sep=settings["output_delimiter"])
         stream.flush()
         os.fsync(stream.fileno())
-    after_files = scope_files(root, config, job, eligible)
-    if before != {canonical(p): fingerprint(p) for p in after_files}:
+    after_files = catalog_files(roots, config, job, eligible)
+    if before != {key: fingerprint(path) for key, (path, _) in after_files.items()}:
         raise ValueError("Arquivos finais mudaram durante a leitura dos metadados; versão anterior preservada")
     return {"status": "partial" if partial or unreadable else "success", "files": len(records),
             "columns": len(rows), "unreadable": unreadable}

@@ -49,6 +49,8 @@ class History:
                 # from recorded provenance, never adopt an unrelated output.
                 migrated = {}
                 for old_key, entry in self.data["entries"].items():
+                    if entry.pop("headers_retired", False):
+                        entry["outputs_retired"] = True
                     record = entry["last_attempt"]
                     if all(record.get(k) for k in ("processor", "job_id", "source")):
                         key = identity(record["processor"], {"id": record["job_id"]}, record["source"])
@@ -89,7 +91,7 @@ class History:
             return "saída modificada externamente"
         return None
 
-    def record(self, key, attempt):
+    def record(self, key, attempt, *, legacy_paths=()):
         before = copy.deepcopy(self.data)
         entry = self.data["entries"].setdefault(key, {})
         attempt["processed_utc"] = utc_now()
@@ -97,18 +99,26 @@ class History:
         if attempt["status"] == "success":
             entry["last_success"] = attempt.copy()
             entry.pop("pending_publication", None)
-            entry.pop("headers_retired", None)
+            entry.pop("outputs_retired", None)
+            entry.pop("released_headers", None)
+            if legacy_paths:
+                entry["legacy_paths"] = sorted(set(entry.get("legacy_paths", [])) | set(legacy_paths))
         try:
             atomic_json(self.path, self.data)
         except Exception:
             self.data = before
             raise
 
-    def pending(self, key, value, attempt):
+    def pending(self, key, value, attempt, *, header_claims=None):
         before = copy.deepcopy(self.data)
         entry = self.data["entries"].setdefault(key, {})
         entry.setdefault("last_attempt", attempt)
         entry["pending_publication"] = value
+        for old_key, paths in (header_claims or {}).items():
+            old = self.entry(old_key)
+            old["released_headers"] = sorted(set(old.get("released_headers", [])) | paths)
+        if entry.get("released_headers"):
+            entry["released_headers"] = sorted(set(entry["released_headers"]) - {canonical(o["path"]) for o in value["outputs"]})
         try:
             atomic_json(self.path, self.data)
         except Exception:
@@ -128,14 +138,21 @@ class History:
 
     @staticmethod
     def owned_outputs(entry):
-        published = [] if entry.get("headers_retired") else entry.get("last_success", {}).get("outputs", [])
-        return published + entry.get("pending_publication", {}).get("outputs", [])
+        published = [] if entry.get("outputs_retired") else entry.get("last_success", {}).get("outputs", [])
+        outputs = published + entry.get("pending_publication", {}).get("outputs", [])
+        if entry.get("released_headers"):
+            released = set(entry["released_headers"])
+            return [o for o in outputs if canonical(o["path"]) not in released]
+        return outputs
 
-    def retire_headers(self, key):
+    def retire_outputs(self, key, *, legacy_paths=()):
         before = copy.deepcopy(self.data)
         entry = self.entry(key)
-        entry["headers_retired"] = True
+        entry["outputs_retired"] = True
         entry.pop("pending_publication", None)
+        entry.pop("released_headers", None)
+        if legacy_paths:
+            entry["legacy_paths"] = sorted(set(entry.get("legacy_paths", [])) | set(legacy_paths))
         try:
             atomic_json(self.path, self.data)
         except Exception:

@@ -60,7 +60,7 @@ Em Windows, caminhos de unidade e UNC são preservados, sem conversão manual de
 
 Uma única barra inicial após decodificar o JSON (`\servidor\share`) não é UNC: é um caminho enraizado sem unidade. Esse formato, assim como `C:pasta`, é rejeitado para evitar resolução no lugar errado. O prefixo longo Windows `\\?\C:\...` ou `\\?\UNC\servidor\share\...` é aceito; o `?` desse prefixo não conta como glob. Um curinga real no destino continua proibido e a mensagem de erro identifica seção, ID e caminho.
 
-Na configuração operacional, o MDB `FIP_BRA_202608_30092026.mdb` usa a regex `^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$` para obter **202608**. O job de metadados lê os CSV e TXT diretamente em `Mensal` e usa `Mensal` como schema.
+Na configuração operacional, o MDB `FIP_BRA_202608_30092026.mdb` usa a regex `^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$` para obter **202608**. O job de metadados reúne os CSV e TXT de `Mensal` e `Mappings` em `Self_Ingesta/file_metadata.csv`.
 
 Origem e destino equivalentes são rejeitados. Arquivos temporários do Excel (`~$`), diretórios/arquivos `.preingesta-*`, arquivos `.tmp`, `.lock`, `.partial`, `.staging`, logs, histórico, metadados atuais e anteriormente registrados e todas as pastas de saída dos conversores são excluídos da descoberta de fontes. Pastas de logs e histórico devem ficar fora dos destinos de dados. Mantenha diretórios de entrada separados dos finais.
 
@@ -68,32 +68,36 @@ Padrões sobrepostos para a mesma origem, nomes derivados em colisão, destinos 
 
 ### Seleção e nomes
 
-Cada job aceita `prefix`. O texto é concatenado literalmente ao nome final, inclusive o separador que você escolher. Com `"prefix": "BRA_"`, o arquivo `Base_RVNE_202608.xlsx` gera, para a aba `PREMIOS`, a saída `BRA_Base_RVNE_202608__PREMIOS.csv`. A busca da origem e a coluna `nome_arquivo` usam o nome original. No catálogo, `TableOrFileName` contém o nome publicado. Para prefixar o próprio catálogo, preencha `prefix` no job `metadata-builder`.
+Excel e MDB geram um CSV por aba ou tabela. O nome começa com o `prefix` opcional seguido do nome da aba ou tabela. Com `have_mes_ref=true`, o fluxo acrescenta a competência antes de `.csv` usando `mes_ref_separator` (padrão `_`). Por exemplo, a aba `PREMIOS` com `"prefix": "BRA_"` gera `BRA_PREMIOS_202608.csv`. Com `have_mes_ref=false`, gera `BRA_PREMIOS.csv`. A coluna `nome_arquivo` identifica a origem completa, como `Base_RVNE_202608.xlsx`. No catálogo, `TableOrFileName` contém o nome publicado.
 
-O valor vazio ou omitido mantém os nomes existentes. Ao mudar o prefixo de uma origem já publicada, arquive as saídas com o nome anterior fora do escopo de ingestão antes de reprocessar essa origem.
+O prefixo é concatenado literalmente e pode ser omitido. Para prefixar o próprio catálogo, preencha `prefix` no job `metadata-builder`. Ao reprocessar uma origem do mesmo job que usava a convenção `arquivo__aba.csv`, o fluxo preserva os CSVs anteriores no destino para arquivamento manual. Depois de confirmar a nova publicação, o catálogo usa os novos nomes. Mudanças adicionais de prefixo ou seleção continuam sujeitas à verificação de saídas antigas.
 
 Excel e MDB usam `tabs: ["BASE_PREMIOS", "BASE_SINISTROS"]` ou `tabs: ["*"]`. Por conveniência, `tabs: "*"` também é aceito. Não se pode combinar `*` com nomes explícitos ou repetir nomes. A seleção de abas Excel exige a capitalização original. No MDB, a seleção aceita diferenças de maiúsculas e minúsculas e usa o nome da tabela do Access na saída. Um nome inexistente mostra a lista disponível. Para MDB, `*` seleciona somente tabelas do tipo `TABLE`, excluindo nomes de sistema `MSys`, `USys` e `~`.
 
 | Fonte | Saída |
 |---|---|
 | `balancete_202601.csv` | `balancete_202601.csv` |
-| `RVNE_IBNR_202602.xlsx`, aba `BASE_PREMIOS` | `RVNE_IBNR_202602__BASE_PREMIOS.csv` |
-| `FIP_SUSEP_202603.mdb`, tabela `GRUPO_RAMOS` | `FIP_SUSEP_202603__GRUPO_RAMOS.csv` |
+| `RVNE_IBNR_202602.xlsx`, aba `BASE_PREMIOS` | `BASE_PREMIOS_202602.csv` |
+| `FIP_SUSEP_202603.mdb`, tabela `GRUPO_RAMOS` | `GRUPO_RAMOS_202603.csv` |
 | `Memoria_calculo_emitidas_202601.txt` | Mesmo nome original |
 
-Caracteres inválidos em nomes Windows de abas/tabelas são substituídos por `_`; espaços/pontos finais são removidos. Colisões após essa sanitização, inclusive capitalização, são rejeitadas. Competência e identificadores do nome-base original são preservados. Se o filesystem rejeitar comprimento ou outra particularidade do nome, a conversão/publicação falha com erro, sem sucesso silencioso.
+Caracteres inválidos em nomes Windows de abas/tabelas são substituídos por `_` e espaços/pontos finais são removidos. Se duas origens produzirem o mesmo nome na mesma pasta, o preflight registra a colisão antes da publicação. Prefixos distintos permitem publicar abas ou tabelas homônimas.
 
 ### Cabeçalhos e colunas de controle
 
 CSV, Excel e MDB usam **uma única normalização**: remover acentos, trocar sequências não alfanuméricas por `_`, remover `_` das extremidades e preservar capitalização. Nomes vazios recebem `coluna_<posição>`. Duplicatas, inclusive diferenças apenas de capitalização, recebem sufixos numéricos determinísticos, evitando colisões com outros nomes originais (`A, A, A_2` vira `A, A_3, A_2`). O mapeamento posicional é salvo no histórico e no evento de publicação do log. Um cabeçalho totalmente vazio/inutilizável é erro; não se tenta adivinhar outra linha de cabeçalho.
 
-Cada linha convertida recebe, ao final, `nome_arquivo` (nome original completo, com extensão e sem caminho) e, quando habilitado, `mes_ref`. Em Excel/MDB, a origem é o XLSX/MDB, nunca o CSV derivado. Colunas reservadas já existentes são validadas **em todas as linhas**, reutilizadas e movidas ao final; dados incompatíveis, duplicatas reservadas ou capitalização conflitante provocam erro. Valores vazios não substituem o valor esperado. Com `have_mes_ref=false`, não se exige competência, não se cria a coluna e uma coluna de negócio existente é preservada.
+Cada linha convertida recebe, ao final, `nome_arquivo` (nome original completo, com extensão e sem caminho) e, quando habilitado, `mes_ref`. As colunas de controle aceitam variações de capitalização, usam a grafia configurada na saída e têm seus valores validados em todas as linhas. Duas colunas correspondentes ao mesmo controle ou um valor conflitante geram erro. Com `have_mes_ref=false`, uma coluna como `MES_REF` pertence aos dados de negócio e conserva a grafia normalizada e os valores da origem.
 
-O CSV é processado com `csv.reader`, `strict=True`, sem inferência de tipos, em streaming. Quoting, aspas e campos multilinha são preservados semanticamente pelo parser/escritor. Acentos, `NA`, `NULL`, zeros à esquerda e precisão textual permanecem intactos. Campos ausentes/excedentes, linhas vazias estruturais, aspas inválidas detectadas pelo parser e erros de decoding abortam a fonte antes da publicação. Não há fallback com `ignore` ou `replace`.
+O CSV é processado em streaming com `csv.reader` e `strict=True`. O leitor preserva aspas, campos multilinha, acentos, `NA`, `NULL`, zeros à esquerda e precisão textual. Campos ausentes ou excedentes, linhas vazias estruturais e aspas inválidas detectadas pelo parser interrompem a conversão antes da publicação.
+
+Nos dois CSVs de sinistros da BRE, `"encoding": "auto"` usa a marca de codificação (BOM) quando presente. Sem BOM, tenta UTF-8 e, se a decodificação falhar, relê o arquivo desde o início em Windows-1252. A codificação usada aparece em `source_encoding` no log de publicação. Na leitura legada, cada byte sem caractere atribuído, como `0x81`, é preservado como o código Unicode correspondente (`U+0081`). O resumo registra um aviso com a quantidade por byte. Um encoding explícito continua exigindo decodificação estrita.
 
 ### Competência
 
 Defina `"mes_ref": "202608"` em `settings`. Use seis dígitos no formato `YYYYMM`, com mês de `01` a `12`. Nos jobs com `"have_mes_ref": true`, informe o nome-base em `source_path`. O fluxo acrescenta `_YYYYMM` antes da extensão no momento da busca.
+
+Nos quatro conversores (CSV, XLSX, MDB e TXT), `mes_ref_separator` define o texto entre o nome-base e a competência. O padrão é `"_"`. Por exemplo, `"mes_ref_separator": " "` faz `Fluxo Mov. PSL e PDR Congênere.csv` corresponder a `Fluxo Mov. PSL e PDR Congênere 202608.csv`. O espaço é literal. A mesma regra seleciona o modelo de cabeçalho quando o arquivo do mês falta. Em um padrão explícito com `{mes_ref}`, escreva o separador no próprio padrão. Quando presente, `mes_ref_regex` define como extrair a competência do nome encontrado.
 
 | Nome em `source_path` | Arquivo procurado para `202608` |
 |---|---|
@@ -109,7 +113,7 @@ Jobs com `have_mes_ref=false` usam a busca original. No túnel TXT, a opção me
 
 Quando falta a origem de um job com `have_mes_ref=true`, o fluxo procura na pasta de origem outro arquivo compatível com o padrão do job. A busca começa no mês anterior mais recente e, se necessário, segue pelos meses posteriores em ordem crescente. O primeiro arquivo com cabeçalho utilizável fornece as colunas. Por exemplo, se a competência for `202608` e só existir `Balancete_202607.csv`, o fluxo publica `Balancete_202608.csv` com o cabeçalho e zero registros. O prefixo configurado também se aplica. O log registra o caminho do modelo em `header_template` e a contagem em `record_count`.
 
-Excel e Access geram um CSV por aba ou tabela selecionada. Em nomes como `FIP_BRA_{mes_ref}_????????.mdb`, o nome provisório conserva a data adicional do modelo. Quando chega o arquivo real, a próxima execução publica os dados e retira as saídas provisórias que passaram a ter outro nome, depois de verificar que continuam contendo apenas o cabeçalho gerado. Uma publicação real já confirmada para a competência é preservada se sua origem for posteriormente removida.
+Para Excel e Access, a saída só com cabeçalho tem o mesmo nome que o CSV da competência solicitada. Por exemplo, duas remessas `FIP_BRA_{mes_ref}_????????.mdb` com datas finais distintas geram o mesmo nome para uma dada tabela e competência. Quando chega a remessa real, a próxima execução substitui o cabeçalho pelos dados. Uma publicação real já confirmada para a competência é preservada se sua origem for posteriormente removida.
 
 O catálogo inclui as saídas vazias. Para TXT mensal declarado como `has_header=false` em `txt_formats`, o cabeçalho vem de `fields`. Se a pasta não tiver nenhum arquivo de outra competência compatível, o job registra um aviso e não gera uma saída sem colunas conhecidas.
 
@@ -186,7 +190,9 @@ Uma queda abrupta pode deixar `.preingesta-run.lock`, `<history_path>.lock` e, n
 
 ## Metadados e contrato da self-ingesta
 
-Cada job lê `source_path` e grava `final_path/output_filename`. No `config.json` operacional, `recursive: false` limita a busca aos arquivos diretamente na pasta, `extensions` seleciona CSV e TXT e `schema_name` define o valor de `TableSchemaOrPath`. O gerador usa `chardet` nos primeiros `sample_bytes` bytes (50.000 por padrão) e `csv.Sniffer` para detectar vírgula, ponto e vírgula, tabulação ou barra vertical. O notebook usa vírgula como fallback. Arquivos temporários, metadados e diretórios de staging ficam fora do catálogo.
+Cada job grava um catálogo em `final_path/output_filename`. Para ler várias pastas, use `"source_paths": ["./Mensal", "./Mappings"]`. Para uma única pasta, a chave `source_path` continua disponível. Os caminhos relativos partem do diretório do JSON. Todas as pastas seguem as opções `recursive` (padrão `true`) e `extensions` (padrão CSV e TXT). Se as pastas se sobrepõem, cada arquivo entra uma vez e a raiz mais específica define seu caminho no catálogo.
+
+O gerador usa `chardet` nos primeiros `sample_bytes` bytes (50.000 por padrão) e `csv.Sniffer` para detectar vírgula, ponto e vírgula, tabulação ou barra vertical. O notebook usa vírgula como fallback. Arquivos temporários, metadados e diretórios de staging ficam fora do catálogo.
 
 Um catálogo completo pode incluir arquivos externos da pasta. Se houver falhas no escopo, o catálogo parcial inclui exclusivamente as saídas das fontes publicadas com sucesso ou revalidadas como atualizadas nesta execução. Tabelas de uma publicação MDB interrompida ficam fora do conjunto, mesmo quando um CSV já chegou ao destino. O resumo indica `metadata[].status = "partial"`. Quando nenhum arquivo confirmado é legível, o gerador preserva o catálogo anterior e registra a falha. Com `continue_on_error=false`, uma falha interrompe o fluxo antes dos metadados.
 
@@ -196,9 +202,9 @@ As **seis colunas e sua ordem** permanecem:
 TableSchemaOrPath,TableOrFileName,ColumnName,DataType,OrdinalPosition,IsNullable
 ```
 
-Quando o job omite `schema_name`, o schema é o caminho relativo da pasta, com `.` para a raiz. `TableOrFileName` contém o nome real e `OrdinalPosition` começa em 1. O gerador remove acentos e caracteres especiais dos cabeçalhos e troca espaços e hífens por underscores. O job operacional usa `output_encoding: "utf-8-sig"`, como o notebook. Ao omitir essa opção no job, vale `settings.output_encoding`.
+Com uma única raiz e sem `schema_name`, o schema é o caminho relativo da pasta, com `.` para a raiz. Com várias raízes, o caminho começa no nome da pasta de origem, como `Mensal`, `Mappings` ou `Mappings/SUSEP`. Esse nome também participa de `file_pattern` em `txt_formats` e `overrides`, por exemplo `Mappings/*.txt`. Um `schema_name` explícito se aplica ao catálogo inteiro. `TableOrFileName` contém o nome real e `OrdinalPosition` começa em 1. Ao omitir `output_encoding` no job, vale `settings.output_encoding`.
 
-`txt_formats` é opcional. Uma declaração correspondente tem precedência sobre a detecção automática. Duas declarações para o mesmo arquivo geram erro. O padrão é comparado ao caminho relativo com `/` usando `fnmatchcase`.
+O gerador remove acentos e caracteres especiais dos cabeçalhos e troca espaços e hífens por underscores. `txt_formats` é opcional. Uma declaração correspondente tem precedência sobre a detecção automática. Duas declarações para o mesmo arquivo geram erro. O padrão é comparado ao caminho relativo com `/` usando `fnmatchcase`.
 
 ```json
 "txt_formats": [

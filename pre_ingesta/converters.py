@@ -1,18 +1,20 @@
 """Conversores de origem com publicação pelo mesmo escritor CSV."""
 
+import codecs
 import csv
 import fnmatch
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 from contextlib import closing
 from datetime import date, datetime, time
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from .common import csv_rows, safe_component, selected_names, write_converted
+from .common import csv_rows, mes_ref, safe_component, selected_names, write_converted
 
 
 class MdbBackend:
@@ -68,13 +70,17 @@ def plan(source, processor, job, scratch, mdb_backend, *, template=None):
         selectors = selected_names(mdb_backend.inspect(template or source, job, scratch), job["tabs"], case_sensitive=False)
     else:
         selectors = [None]
+    month = mes_ref(source, job) if processor in ("xlsx-to-csv", "mdb-to-csv") else None
+    suffix = job.get("mes_ref_separator", "_") + month if month else ""
     result = []
     for selector in selectors:
         if selector is not None:
-            name = f"{source.stem}__{safe_component(selector)}.csv"
+            name = f"{safe_component(selector)}{suffix}.csv"
         else:
             name = source.name if processor == "txt-tunnel" else source.stem + ".csv"
         filename = job.get("prefix", "") + name
+        if selector is not None and PureWindowsPath(filename).is_reserved():
+            raise ValueError(f"Nome de saída reservado no Windows: {filename}")
         result.append({"path": str(Path(job["final_path"]) / filename), "selector": selector})
     # Windows filenames are case insensitive even when a test runs elsewhere.
     names = [Path(o["path"]).name.casefold() for o in result]
@@ -146,7 +152,8 @@ def _excel_prepare(source, job, outputs, stage, settings):
                                   names=list(range(len(header))), converters=converters, na_filter=False)
             for row, column in formula_cells:
                 if row - 2 >= len(frame) or frame.iat[row - 2, column - 1] == "":
-                    raise ValueError(f"Fórmula sem valor em cache: {name}!{get_column_letter(column)}{row}")
+                    raise ValueError(f"Fórmula sem valor em cache: {name}!{get_column_letter(column)}{row}. "
+                                     "Recalcule e salve a planilha no Excel antes de exportar.")
             rows = (row for row in frame.itertuples(index=False, name=None) if any(row))
             temp = Path(stage) / f"{index}.csv"
             info = write_converted(temp, header, rows, source, job, settings)
@@ -155,17 +162,18 @@ def _excel_prepare(source, job, outputs, stage, settings):
 
 
 def _txt_template_header(template, output, config, temp):
-    from .metadata import detectar_encoding, detectar_separador
+    from .metadata import catalog_path, catalog_roots, detectar_encoding, detectar_separador
 
     target = Path(output["path"])
     formats = []
     for meta in config["metadata-builder"]:
-        if ".txt" not in meta["extensions"] or not target.is_relative_to(meta["source_path"]):
+        if ".txt" not in meta["extensions"]:
             continue
-        relative = target.relative_to(meta["source_path"]).as_posix()
-        if not meta["recursive"] and "/" in relative:
-            continue
-        formats.extend(fmt for fmt in meta["txt_formats"] if fnmatch.fnmatchcase(relative, fmt["file_pattern"]))
+        for root in catalog_roots(meta):
+            if target.is_relative_to(root) and (meta["recursive"] or target.parent == root):
+                relative = catalog_path(target, root, meta).as_posix()
+                formats.extend(fmt for fmt in meta["txt_formats"] if fnmatch.fnmatchcase(relative, fmt["file_pattern"]))
+                break
     if formats:
         fmt = formats[0]
         if any(other != fmt for other in formats[1:]):
@@ -193,7 +201,64 @@ def _txt_template_header(template, output, config, temp):
     return [output | {"temp": str(temp), "record_count": 0, "control_columns": []}]
 
 
+def _csv_encodings(path, configured):
+    if configured != "auto":
+        return [configured]
+    with path.open("rb") as stream:
+        start = stream.read(4)
+    for marker, enc in ((codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+                        (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+                        (codecs.BOM_UTF8, "utf-8-sig")):
+        if start.startswith(marker):
+            return [enc]
+    return ["utf-8", "windows-1252"]
+
+
+def _legacy_csv_lines(stream, unmapped):
+    """Preserva a posição e o valor dos bytes sem caractere atribuído no CP1252."""
+    def preserve(match):
+        byte = ord(match[0]) - 0xDC00
+        key = f"0x{byte:02X}"
+        unmapped[key] = unmapped.get(key, 0) + 1
+        return chr(byte)
+
+    escaped = re.compile(r"[\udc80-\udcff]")
+    for line in stream:
+        yield escaped.sub(preserve, line)
+
+
+def _prepare_csv(source, job, output, stage, settings, *, template=None):
+    path = template or source
+    temp = Path(stage) / "converted-0.csv"
+    candidates = _csv_encodings(path, job["encoding"])
+    for enc in candidates:
+        unmapped = {}
+        legacy = job["encoding"] == "auto" and enc == "windows-1252"
+        errors = "surrogateescape" if legacy or template else "strict"
+        try:
+            with path.open(encoding=enc, errors=errors, newline="") as stream:
+                lines = _legacy_csv_lines(stream, unmapped) if legacy else stream
+                header, rows = csv_rows(lines, job["delimiter"])
+                if template:
+                    # O buffer pode alcançar dados antigos inválidos depois do cabeçalho.
+                    for name in header:
+                        name.encode("utf-8")
+                    rows = ()
+                info = write_converted(temp, header, rows, source, job, settings)
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            if enc == candidates[-1]:
+                raise
+            continue
+        if job["encoding"] == "auto":
+            info["source_encoding"] = enc
+            if unmapped:
+                info["unmapped_bytes"] = unmapped
+        return [output | info | {"temp": str(temp)}]
+
+
 def prepare_headers(source, template, processor, job, outputs, stage, config, mdb_backend):
+    if processor == "csv-encoding-conversor":
+        return _prepare_csv(source, job, outputs[0], stage, config["settings"], template=template)
     if processor == "txt-tunnel":
         return _txt_template_header(template, outputs[0], config, Path(stage) / "payload.txt")
     headers = []
@@ -214,19 +279,11 @@ def prepare_headers(source, template, processor, job, outputs, stage, config, md
                 header.extend([""] * ((width or 0) - len(header)))
                 headers.append(header)
     else:
-        if processor == "mdb-to-csv":
-            names = [o["selector"] for o in outputs]
-            raw = mdb_backend.extract(template, job, names, stage, headers_only=True)
-            paths = [Path(raw[name]) for name in names]
-            encoding, delimiter = "utf-8-sig", ","
-        else:
-            paths = [template]
-            encoding, delimiter = job["encoding"], job["delimiter"]
-        for path in paths:
-            with path.open(encoding=encoding, errors="surrogateescape", newline="") as stream:
-                header, _ = csv_rows(stream, delimiter)
-                for name in header:
-                    name.encode("utf-8")  # Rejeita bytes inválidos no cabeçalho mesmo com buffer de leitura antecipada.
+        names = [o["selector"] for o in outputs]
+        raw = mdb_backend.extract(template, job, names, stage, headers_only=True)
+        for name in names:
+            with Path(raw[name]).open(encoding="utf-8-sig", newline="") as stream:
+                header, _ = csv_rows(stream, ",")
                 headers.append(header)
     results = []
     for index, (output, header) in enumerate(zip(outputs, headers, strict=True)):
@@ -237,25 +294,23 @@ def prepare_headers(source, template, processor, job, outputs, stage, config, md
 
 
 def prepare(source, processor, job, outputs, stage, settings, mdb_backend):
+    if processor == "csv-encoding-conversor":
+        return _prepare_csv(source, job, outputs[0], stage, settings)
     if processor == "xlsx-to-csv":
         return _excel_prepare(source, job, outputs, stage, settings)
     if processor == "txt-tunnel":
         temp = Path(stage) / "payload.txt"
         shutil.copyfile(source, temp)
         return [outputs[0] | {"temp": str(temp), "record_count": None}]
-    if processor == "mdb-to-csv":
-        names = [o["selector"] for o in outputs]
-        raw = mdb_backend.extract(source, job, names, stage)
-        if set(raw) != set(names) or not all(Path(p).is_file() for p in raw.values()):
-            raise ValueError("Extração MDB incompleta: tabelas solicitadas sem arquivo")
-        inputs = [(o, raw[o["selector"]], "utf-8-sig", ",") for o in outputs]
-    else:
-        inputs = [(outputs[0], source, job["encoding"], job["delimiter"])]
+    names = [o["selector"] for o in outputs]
+    raw = mdb_backend.extract(source, job, names, stage)
+    if set(raw) != set(names) or not all(Path(p).is_file() for p in raw.values()):
+        raise ValueError("Extração MDB incompleta: tabelas solicitadas sem arquivo")
     result = []
-    for index, (output, input_path, enc, delim) in enumerate(inputs):
+    for index, output in enumerate(outputs):
         temp = Path(stage) / f"converted-{index}.csv"
-        with open(input_path, encoding=enc, newline="") as stream:
-            header, rows = csv_rows(stream, delim)
+        with open(raw[output["selector"]], encoding="utf-8-sig", newline="") as stream:
+            header, rows = csv_rows(stream, ",")
             info = write_converted(temp, header, rows, source, job, settings)
         result.append(output | info | {"temp": str(temp)})
     return result

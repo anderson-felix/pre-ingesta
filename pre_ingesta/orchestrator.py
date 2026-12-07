@@ -9,11 +9,22 @@ import uuid
 from pathlib import Path
 
 from . import metadata
-from .common import PROCESSOR_VERSIONS, atomic_json, canonical, digest, fingerprint, locks, mes_ref, utc_now, within
+from .common import PROCESSOR_VERSIONS, atomic_json, canonical, digest, fingerprint, locks, mes_ref, safe_component, utc_now, within
 from .config import CONVERTERS, load_config
 from .converters import MdbBackend, plan, prepare, prepare_headers
 from .discovery import belongs_to_other_month, discover, header_templates, metadata_paths, monthly_path
 from .history import History, identity, signature
+
+
+def legacy_tab_output(output, record):
+    """Reconhece exclusivamente o nome arquivo__aba.csv comprovado pelo histórico."""
+    selector = output.get("selector")
+    if not selector or record.get("processor") not in ("xlsx-to-csv", "mdb-to-csv"):
+        return False
+    job = record["effective_config"]
+    stem = Path(record.get("source_name") or record["source"]).stem
+    name = job.get("prefix", "") + stem + "__" + safe_component(selector) + ".csv"
+    return canonical(Path(job["final_path"]) / name) == canonical(output["path"])
 
 
 class Runner:
@@ -26,7 +37,7 @@ class Runner:
         self.log_file = None
         self.blocked_scopes = set()
         self.confirmed_keys = set()
-        self.superseded_headers = []
+        self.superseded_outputs = []
         self.summary = {"run_id": self.run_id, "status": "success", "found": 0,
                         "first_processed": 0, "reprocessed": 0, "skipped": 0,
                         "failures": [], "warnings": [], "files": [], "outputs": [], "metadata": [],
@@ -74,9 +85,11 @@ class Runner:
                     and attempt.get("processor") == processor and attempt.get("effective_config") == job
                     and mes_ref(attempt.get("source_name") or attempt["source"], job) == month):
                 raise ValueError("Publicação real pendente; a recuperação exige a origem da competência")
-            if (entry.get("headers_retired") or bool(success.get("header_template")) != headers_only
-                    or success.get("processor") != processor or success.get("job_id") != job["id"]
-                    or success.get("monthly_job_signature", success.get("config_signature")) != sig):
+            if (entry.get("outputs_retired") or entry.get("released_headers") or bool(success.get("header_template")) != headers_only
+                    or success.get("processor") != processor or success.get("job_id") != job["id"]):
+                continue
+            if (success.get("monthly_job_signature", success.get("config_signature")) != sig
+                    and not (success.get("effective_config") == job and all(legacy_tab_output(o, success) for o in success["outputs"]))):
                 continue
             if mes_ref(success.get("source_name") or success["source"], job) != month:
                 continue
@@ -117,6 +130,23 @@ class Runner:
         if last_error is not None:
             raise ValueError(f"Nenhum modelo com cabeçalho utilizável para {month}: {last_error}") from last_error
         return None
+
+    def replaceable_headers(self, old_key, processor, job, source, month, output):
+        """Só permite transferir um destino entre origens quando ele é um cabeçalho deste job e mês."""
+        old = self.history.entry(old_key)
+        owner = old.get("last_success") or old.get("last_attempt", {})
+        if owner.get("source") and canonical(owner["source"]) == canonical(source) and owner.get("processor") == processor:
+            raise ValueError(f"ID do job alterado para uma origem já processada: {job['id']!r}; "
+                             f"mantenha o ID anterior {owner.get('job_id')!r} para preservar a propriedade e reprocessar {output['path']}")
+        owned = self.history.owned_outputs(old)
+        if (not month or processor not in ("xlsx-to-csv", "mdb-to-csv") or owner.get("processor") != processor
+                or not owner.get("header_template") or owner.get("effective_config") != job
+                or mes_ref(owner["source_name"], job) != month or not all(o.get("header_sha256") for o in owned)):
+            raise ValueError(f"Destino pertence a outra origem/job no histórico: {output['path']}")
+        target = canonical(output["path"])
+        prior = [o for o in owned if canonical(o["path"]) == target and o["selector"] == output["selector"]]
+        if not prior or (Path(output["path"]).exists() and not any(self.matches_header(o) for o in prior)):
+            raise ValueError(f"Saída de cabeçalho alterada externamente: {output['path']}")
 
     def preflight(self):
         tasks, seen = [], {}
@@ -190,11 +220,17 @@ class Runner:
                             raise ValueError("Publicação real pendente; a recuperação exige a origem da competência")
                         expected = {canonical(o["path"]) for o in outputs}
                         obsolete = {o["path"]: o for o in previous if canonical(o["path"]) not in expected and Path(o["path"]).exists()}
-                        same_job = (success or entry.get("last_attempt", {})).get("effective_config") == job
+                        record = success or entry.get("last_attempt", {})
+                        same_job = record.get("effective_config") == job
+                        legacy = [p for p, o in obsolete.items() if same_job and legacy_tab_output(o, record)]
+                        for path in legacy:
+                            del obsolete[path]
+                        legacy.extend(entry.get("pending_publication", {}).get("legacy_paths", []))
                         stale = sorted(p for p, o in obsolete.items() if not (same_job and o.get("header_sha256")))
                         if stale:
                             self.blocked_scopes.update(str(Path(p).parent) for p in stale)
                             raise ValueError(f"Saídas antigas fora da seleção ativa: {stale}. Mova-as para quarentena fora de TODOS os escopos de ingestão e execute novamente")
+                        header_claims = {}
                         for output in outputs:
                             target = canonical(output["path"])
                             if target == canonical(source):
@@ -205,16 +241,12 @@ class Runner:
                                         self.blocked_scopes.add(earlier["job"]["final_path"])
                                 raise ValueError(f"Colisão de destino: {output['path']}; responsável anterior={destinations[target]}")
                             if target in owners and owners[target] != key:
-                                owner = self.history.entry(owners[target]).get("last_success", {})
-                                if owner.get("source") and canonical(owner["source"]) == canonical(source) and owner.get("processor") == processor:
-                                    raise ValueError(
-                                        f"ID do job alterado para uma origem já processada: {job['id']!r}; "
-                                        f"mantenha o ID anterior {owner.get('job_id')!r} para preservar a propriedade e reprocessar {output['path']}"
-                                    )
-                                raise ValueError(f"Destino pertence a outra origem/job no histórico: {output['path']}")
-                            if Path(output["path"]).exists() and target not in owners:
+                                old_key = owners[target]
+                                self.replaceable_headers(old_key, processor, job, source, month, output)
+                                header_claims.setdefault(old_key, set()).add(target)
+                            elif Path(output["path"]).exists() and target not in owners:
                                 raise ValueError(f"Destino preexistente sem propriedade no histórico: {output['path']}; mova para quarentena antes da primeira execução")
-                            if template and Path(output["path"]).exists():
+                            elif template and Path(output["path"]).exists():
                                 prior = [o for o in previous if canonical(o["path"]) == target]
                                 if any(not o.get("header_sha256") for o in prior):
                                     raise ValueError(f"Origem ausente; saída real existente preservada: {output['path']}")
@@ -225,7 +257,8 @@ class Runner:
                         reason = self.history.reason(key, attrs, sig, [o["path"] for o in outputs])
                         tasks.append({"processor": processor, "job": job, "source": source, "key": key,
                                       "sig": sig, "attrs": attrs, "outputs": outputs, "reason": reason,
-                                      "template": template, "headers": headers, "obsolete_headers": list(obsolete.values())})
+                                      "template": template, "headers": headers, "obsolete_headers": list(obsolete.values()),
+                                      "legacy_paths": legacy, "header_claims": header_claims})
                         self.event("discovery", reason or "atualizado", job, source, outputs=outputs)
                     except Exception as exc:
                         self.fail("preflight", exc, job, source, processor, key, attrs, sig, operation=operation)
@@ -249,11 +282,14 @@ class Runner:
                 continue
             historical_outputs = self.history.owned_outputs(entry)
             record = success or entry.get("last_attempt", {})
+            month = self.settings.get("mes_ref")
             replacements = [t["key"] for t in tasks if t["processor"] == record.get("processor")
                             and t["job"] == record.get("effective_config")]
-            if (replacements and historical_outputs and all(o.get("header_sha256") for o in historical_outputs)
-                    and mes_ref(record["source_name"], record["effective_config"]) == self.settings.get("mes_ref")):
-                self.superseded_headers.append((key, replacements, historical_outputs))
+            if (replacements and historical_outputs and month and record["effective_config"].get("have_mes_ref")
+                    and mes_ref(record.get("source_name") or record["source"], record["effective_config"]) == month
+                    and (all(o.get("header_sha256") for o in historical_outputs)
+                         or (not entry.get("pending_publication") and all(legacy_tab_output(o, record) for o in historical_outputs)))):
+                self.superseded_outputs.append((key, replacements, record))
                 continue
             for output in historical_outputs:
                 path = output["path"]
@@ -302,8 +338,11 @@ class Runner:
             # Persist intent BEFORE publication, so even an uncatchable crash has ownership.
             intent = {"stage": str(stage), "outputs": [{k: v for k, v in o.items() if k != "temp"} for o in prepared],
                       "run_id": self.run_id, **({"header_template": str(template)} if template else {})}
+            if task["legacy_paths"]:
+                intent["legacy_paths"] = sorted(set(task["legacy_paths"]))
             self.history.pending(key, intent, self.attempt(processor, job, source, attrs, sig, "failed", intent["outputs"],
-                                                           error="Publicação ainda não confirmada", stage="publish"))
+                                                           error="Publicação ainda não confirmada", stage="publish"),
+                                 header_claims=task["header_claims"])
             publishing = True
             for output in prepared:
                 os.replace(output["temp"], output["path"])
@@ -313,7 +352,8 @@ class Runner:
             if fingerprint(input_path) != input_attrs:
                 raise ValueError("Origem alterada durante publicação; conjunto não registrado como válido. Consulte recovery.json")
             self.remove_obsolete_headers(task["obsolete_headers"])
-            self.history.record(key, self.attempt(processor, job, source, attrs, sig, "success", final))
+            self.history.record(key, self.attempt(processor, job, source, attrs, sig, "success", final),
+                                legacy_paths=task["legacy_paths"])
             self.confirmed_keys.add(key)
             publishing = False
             if self.history.entry(key)["last_success"] and reason == "primeiro processamento":
@@ -324,6 +364,10 @@ class Runner:
             self.summary["files"].append({"source": str(source), "status": "processed", "reason": reason, "outputs": final,
                                          **({"header_template": str(template)} if template else {})})
             self.event("publish", reason, job, source, outputs=final, status="success")
+            for output in final:
+                if output.get("unmapped_bytes"):
+                    self.warn(f"{input_path}: bytes sem caractere em Windows-1252 preservados como U+00XX "
+                              f"(ocorrências por byte: {output['unmapped_bytes']})", job)
             # Earlier partial attempts remain inspectable until a full success.
             # Keep their recovery manifests for manual audit; discovery excludes them.
         except Exception as exc:
@@ -356,18 +400,21 @@ class Runner:
                 path.unlink()
 
     def make_metadata(self):
+        owners = self.history.owners()
+        self.config["_legacy_data_paths"] = {canonical(p) for entry in self.history.data["entries"].values()
+                                             for p in entry.get("legacy_paths", [])} - owners.keys()
         confirmed = {canonical(o["path"]): o["fingerprint"] for key in self.confirmed_keys
                      for o in self.history.entry(key)["last_success"]["outputs"] if o.get("fingerprint")}
         converted = {canonical(o["path"]): o.get("control_columns", [self.settings["source_filename_column"]] +
                      ([self.settings["mes_ref_column"]] if entry.get("last_success", {}).get("effective_config", {}).get("have_mes_ref") else []))
-                     for entry in self.history.data["entries"].values()
+                     for key, entry in self.history.data["entries"].items()
                      for o in entry.get("last_success", {}).get("outputs", [])
-                     if not entry.get("headers_retired") and (entry.get("last_success", {}).get("processor") != "txt-tunnel" or o.get("header_sha256"))}
+                     if owners.get(canonical(o["path"])) == key and (entry["last_success"].get("processor") != "txt-tunnel" or o.get("header_sha256"))}
         for job in self.config["metadata-builder"]:
             target = Path(job["final_path"]) / job["output_filename"]
             try:
-                partial = any(within(scope, job["source_path"]) or within(job["source_path"], scope)
-                              for scope in self.blocked_scopes)
+                partial = any(within(scope, root) or within(root, scope)
+                              for scope in self.blocked_scopes for root in job["source_paths"])
                 with tempfile.TemporaryDirectory(prefix=".preingesta-metadata-", dir=job["final_path"]) as scratch:
                     temp = Path(scratch) / "metadata.csv"
                     info = metadata.build(job, self.config, temp, converted, confirmed, partial)
@@ -387,13 +434,18 @@ class Runner:
     def execute(self):
         # Local host lock + shared destination locks. All configured scopes participate.
         paths = [Path(tempfile.gettempdir()) / ".preingesta-host.lock", Path(str(self.settings["history_path"]) + ".lock")]
+        data_destinations = [j["final_path"] for section in CONVERTERS for j in self.config[section]]
         for section in CONVERTERS + ("metadata-builder",):
             for job in self.config[section]:
                 paths.append(Path(job["final_path"]) / ".preingesta-run.lock")
                 if section == "metadata-builder":
-                    paths.append(Path(job["source_path"]) / ".preingesta-run.lock")
-                    if job["recursive"] and Path(job["source_path"]).is_dir():
-                        paths.extend(p / ".preingesta-run.lock" for p in Path(job["source_path"]).rglob("*") if p.is_dir() and not p.name.startswith(".preingesta-"))
+                    for root in metadata.catalog_roots(job):
+                        if not root.is_dir() and not any(within(dest, root) for dest in data_destinations):
+                            # Uma raiz somente de leitura ausente será reportada pelo catálogo.
+                            continue
+                        paths.append(root / ".preingesta-run.lock")
+                        if job["recursive"]:
+                            paths.extend(p / ".preingesta-run.lock" for p in root.rglob("*") if p.is_dir() and not p.name.startswith(".preingesta-"))
         with locks(paths, self.run_id):
             self.history = History(self.settings["history_path"])
             self.config["_previous_metadata_paths"] = self.history.data.get("metadata_outputs", [])
@@ -409,13 +461,15 @@ class Runner:
                     self.process(task)
                 except Exception as exc:
                     self.fail("read", exc, task["job"], task["source"], task["processor"], task["key"], task["attrs"], task["sig"])
-            for key, replacements, headers in self.superseded_headers:
+            for key, replacements, record in self.superseded_outputs:
                 if self.confirmed_keys.issuperset(replacements):
+                    prior = self.history.owned_outputs(self.history.entry(key))
+                    legacy = {o["path"] for o in prior if legacy_tab_output(o, record)}
                     try:
-                        self.remove_obsolete_headers(headers)
-                        self.history.retire_headers(key)
+                        self.remove_obsolete_headers([o for o in prior if o["path"] not in legacy])
+                        self.history.retire_outputs(key, legacy_paths=legacy)
                     except (OSError, ValueError) as exc:
-                        self.blocked_scopes.update(str(Path(o["path"]).parent) for o in headers)
+                        self.blocked_scopes.update(str(Path(o["path"]).parent) for o in prior)
                         self.fail("publish", exc)
             if self.summary["failures"] and not self.settings["continue_on_error"]:
                 for job in self.config["metadata-builder"]:

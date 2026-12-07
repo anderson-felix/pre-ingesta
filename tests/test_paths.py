@@ -14,6 +14,7 @@ from pre_ingesta.config import CONVERTERS, load_config, resolve
 from pre_ingesta.discovery import discover, monthly_path
 from pre_ingesta.paths import has_glob
 from pre_ingesta.history import History, identity
+from pre_ingesta.metadata import catalog_path, catalog_roots
 
 
 class GlobPathTests(unittest.TestCase):
@@ -118,9 +119,16 @@ class WindowsPathTests(unittest.TestCase):
                     if not has_glob(pattern):
                         self.assertEqual(mes_ref(pattern, job), month)
         for job in config["metadata-builder"]:
-            if not job["txt_formats"]:
-                # Com a lista vazia, vale a detecção do notebook.
-                continue
+            roots = catalog_roots(job)
+            self.assertTrue(all(root.is_absolute() and not has_glob(root) for root in roots))
             for source_job in config["txt-tunnel"]:
-                relative = PureWindowsPath(source_job["final_path"]).relative_to(PureWindowsPath(job["source_path"])) / PureWindowsPath(source_job["source_path"]).name
-                self.assertEqual(sum(fnmatch.fnmatchcase(relative.as_posix(), rule["file_pattern"]) for rule in job["txt_formats"]), 1)
+                source = Path(source_job["source_path"])
+                if source_job.get("have_mes_ref"):
+                    source = monthly_path(source, source_job, config["settings"]["mes_ref"])
+                target = Path(source_job["final_path"]) / (source_job.get("prefix", "") + source.name)
+                for root in roots:
+                    if target.is_relative_to(root) and (job["recursive"] or target.parent == root):
+                        relative = catalog_path(target, root, job).as_posix()
+                        # Zero regras usa a detecção do notebook; duas regras são ambíguas.
+                        self.assertLessEqual(sum(fnmatch.fnmatchcase(relative, rule["file_pattern"]) for rule in job["txt_formats"]), 1)
+                        break

@@ -66,6 +66,41 @@ def resolve(base, value):
     return str(path if path.is_absolute() else (base / path).absolute())
 
 
+def _job_paths(job, section, base):
+    label = f"{section}[id={job['id']}]"
+
+    def resolved(field, value):
+        try:
+            return resolve(base, value)
+        except ValueError as exc:
+            raise ValueError(f"{label}.{field}: {exc}") from exc
+
+    job["final_path"] = resolved("final_path", job.get("final_path"))
+    if has_glob(job["final_path"]):
+        raise ValueError(f"{label}.final_path não aceita glob: {job['final_path']!r}")
+    if section == "metadata-builder" and "source_paths" in job:
+        if "source_path" in job:
+            raise ValueError(f"{label}: use apenas um de source_path ou source_paths")
+        values = require(job["source_paths"], list, f"{label}.source_paths")
+        if not values:
+            raise ValueError(f"{label}.source_paths exige pelo menos uma pasta")
+        sources = [resolved(f"source_paths[{i}]", value) for i, value in enumerate(values)]
+    else:
+        job["source_path"] = resolved("source_path", job.get("source_path"))
+        sources = [job["source_path"]]
+    final = canonical(job["final_path"])
+    roots = {}
+    for source in sources:
+        key = canonical(source)
+        if key == final:
+            raise ValueError("Origem e destino equivalentes")
+        if section == "metadata-builder" and has_glob(source):
+            raise ValueError(f"{label}: a raiz de metadados deve ser uma pasta sem glob: {source!r}")
+        roots.setdefault(key, source)
+    if section == "metadata-builder":
+        job["source_paths"] = list(roots.values())
+
+
 def unknown(data, allowed, label):
     extra = set(data) - set(allowed)
     if extra:
@@ -118,18 +153,17 @@ def load_config(path):
             require(job, dict, section)
             extra = {"prefix"}
             if section in CONVERTERS:
-                extra |= {"have_mes_ref", "mes_ref_regex"}
+                extra |= {"have_mes_ref", "mes_ref_regex", "mes_ref_separator"}
             if section == "csv-encoding-conversor":
                 extra |= {"encoding", "delimiter"}
             elif section in ("xlsx-to-csv", "mdb-to-csv"):
                 extra |= {"tabs"}
                 extra |= {"formula_policy", "column_formats"} if section == "xlsx-to-csv" else {"mdb_architecture", "mdb_providers"}
             elif section == "metadata-builder":
-                extra |= {"output_filename", "schema_name", "extensions", "sample_bytes", "recursive",
+                extra |= {"source_paths", "output_filename", "schema_name", "extensions", "sample_bytes", "recursive",
                           "output_encoding", "txt_formats", "overrides"}
             unknown(job, common | extra, section)
-            for field in common:
-                text(job.get(field), f"{section}.{field}")
+            text(job.get("id"), f"{section}.id")
             prefix = job.get("prefix")
             if prefix is not None:
                 label = f"{section}[id={job['id']}].prefix"
@@ -142,16 +176,14 @@ def load_config(path):
             if job["id"] in ids:
                 raise ValueError(f"id duplicado: {job['id']}")
             ids.add(job["id"])
-            for field in ("source_path", "final_path"):
-                try:
-                    job[field] = resolve(path.parent, job[field])
-                except ValueError as exc:
-                    raise ValueError(f"{section}[id={job['id']}].{field}: {exc}") from exc
-            if has_glob(job["final_path"]):
-                raise ValueError(f"{section}[id={job['id']}].final_path não aceita glob: {job['final_path']!r}")
-            if canonical(job["source_path"]) == canonical(job["final_path"]):
-                raise ValueError("Origem e destino equivalentes")
+            _job_paths(job, section, path.parent)
             if "have_mes_ref" in extra:
+                if "mes_ref_separator" in job:
+                    sep = require(job["mes_ref_separator"], str, f"{section}[id={job['id']}].mes_ref_separator")
+                    if INVALID_FILENAME_CHARS.search(sep):
+                        raise ValueError(f"mes_ref_separator inválido para um nome de arquivo: {sep!r}")
+                    if sep == "_":
+                        job.pop("mes_ref_separator")  # Equivalente ao padrão também no histórico.
                 if section != "txt-tunnel" or "have_mes_ref" in job:
                     require(job.get("have_mes_ref"), bool, "have_mes_ref")
                 if "mes_ref_regex" in job:
@@ -159,7 +191,8 @@ def load_config(path):
                     if "mes_ref" not in pattern.groupindex:
                         raise ValueError("mes_ref_regex exige grupo nomeado (?P<mes_ref>...)")
             if section == "csv-encoding-conversor":
-                encoding(job.get("encoding"))
+                if job.get("encoding") != "auto":
+                    encoding(job.get("encoding"))
                 delimiter(job.get("delimiter"))
             if section in ("xlsx-to-csv", "mdb-to-csv"):
                 tabs = job.get("tabs")
@@ -191,8 +224,6 @@ def load_config(path):
                 if Path(output).name != output or "\\" in output or Path(output).suffix.lower() != ".csv":
                     raise ValueError("output_filename deve ser nome simples .csv")
                 job["output_filename"] = job.get("prefix", "") + output
-                if has_glob(job["source_path"]):
-                    raise ValueError(f"metadata-builder[id={job['id']}].source_path deve ser uma pasta raiz, sem glob: {job['source_path']!r}")
                 _metadata_options(job)
     # State/logs must not overlap data output directories.
     destinations = [j["final_path"] for sec in CONVERTERS for j in config[sec]]
