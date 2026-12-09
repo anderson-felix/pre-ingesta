@@ -115,7 +115,7 @@ def _excel_layout(sheet, formula_policy):
             if cell.value is None:
                 continue
             width = max(width, cell.column)
-            if cell.data_type == "e":
+            if cell.data_type == "e" and (cell.row == 1 or formula_policy != "cached_or_blank"):
                 raise ValueError(f"Célula Excel contém erro: {sheet.title}!{cell.coordinate}={cell.value}")
             if cell.data_type == "f":
                 if cell.row == 1 or formula_policy == "reject":
@@ -128,6 +128,33 @@ def _excel_layout(sheet, formula_policy):
         raise ValueError(f"Aba sem cabeçalho: {sheet.title}")
     header.extend([""] * (width - len(header)))
     return header, formulas
+
+
+def _cached_rows_or_blank(sheet, converters, formula_cells, issues):
+    """Lê o cache antes que o pandas converta erros do Excel em NaN e descarte linhas vazias."""
+    from openpyxl.utils import get_column_letter
+
+    sheet.reset_dimensions()
+    for number, cells in enumerate(sheet.iter_rows(min_row=2, max_col=len(converters)), 2):
+        row = []
+        for index, cell in enumerate(cells):
+            value = cell.value
+            issue = None
+            if cell.data_type == "e" or (isinstance(value, float) and math.isnan(value)):
+                issue = "cell_errors"
+            elif value is None and (number, index + 1) in formula_cells:
+                issue = "missing_cache"
+            if issue:
+                stats = issues.setdefault(issue, {"count": 0, "examples": []})
+                stats["count"] += 1
+                if len(stats["examples"]) < 5:
+                    stats["examples"].append(f"{sheet.title}!{get_column_letter(index + 1)}{number}")
+                value = None
+            elif isinstance(value, float) and value.is_integer():
+                value = int(value)  # Mesmo formato numérico de pandas.read_excel.
+            row.append(converters[index](value))
+        if any(row):
+            yield row
 
 
 def _excel_prepare(source, job, outputs, stage, settings):
@@ -148,15 +175,21 @@ def _excel_prepare(source, job, outputs, stage, settings):
                 raise ValueError(f"column_formats não encontrado no cabeçalho da aba {name}: {sorted(missing)}")
             # Converte antes da inferência de tipos para preservar códigos como "001" e literais "NA".
             converters = {i: partial(excel_value, mask=masks.get(label)) for i, label in enumerate(header)}
-            frame = pd.read_excel(workbook, sheet_name=name, header=None, skiprows=1,
-                                  names=list(range(len(header))), converters=converters, na_filter=False)
-            for row, column in formula_cells:
-                if row - 2 >= len(frame) or frame.iat[row - 2, column - 1] == "":
-                    raise ValueError(f"Fórmula sem valor em cache: {name}!{get_column_letter(column)}{row}. "
-                                     "Recalcule e salve a planilha no Excel antes de exportar.")
-            rows = (row for row in frame.itertuples(index=False, name=None) if any(row))
+            issues = {}
+            if job["formula_policy"] == "cached_or_blank":
+                rows = _cached_rows_or_blank(workbook.book[name], converters, set(formula_cells), issues)
+            else:
+                frame = pd.read_excel(workbook, sheet_name=name, header=None, skiprows=1,
+                                      names=list(range(len(header))), converters=converters, na_filter=False)
+                for row, column in formula_cells:
+                    if row - 2 >= len(frame) or frame.iat[row - 2, column - 1] == "":
+                        raise ValueError(f"Fórmula sem valor em cache: {name}!{get_column_letter(column)}{row}. "
+                                         "Recalcule e salve a planilha no Excel antes de exportar.")
+                rows = (row for row in frame.itertuples(index=False, name=None) if any(row))
             temp = Path(stage) / f"{index}.csv"
             info = write_converted(temp, header, rows, source, job, settings)
+            if issues:
+                info["excel_issues"] = issues
             results.append(output | info | {"temp": str(temp)})
     return results
 

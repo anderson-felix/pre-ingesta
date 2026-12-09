@@ -769,6 +769,69 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "success", result["failures"])
         self.assertEqual([row[:2] for row in self.read_csv(result["outputs"][0])[1:]], [["001", "0"], ["002", "3"]])
 
+    def test_xlsx_cached_or_blank_publishes_all_sheets_and_reports_cells(self):
+        job = self.add_job("xlsx-to-csv", formula_policy="cached", have_mes_ref=False,
+                           column_formats={"Codigo": "0000"})
+        book = self.workbook(sheets={
+            "Mapping_Balancesheet": [["Codigo", "Erro", "Saldo", "Ativo", "Texto"],
+                                     [12, "=1/0", "=1-1", False, "NA"], ["003", "#N/A", 1.5, True, "NULL"]],
+            "CAT_LOSSES": [["Codigo"] + [f"Campo{i}" for i in range(2, 10)]] + [[]] * 519
+                          + [["001"] + [None] * 7 + ["=1+2"]],
+            "OUTLIERS": [["Codigo"], [0]],
+        })
+        cached = self.root / "cached.xlsx"
+        with zipfile.ZipFile(book) as original, zipfile.ZipFile(cached, "w") as updated:
+            for item in original.infolist():
+                data = original.read(item)
+                if item.filename == "xl/worksheets/sheet1.xml":
+                    data = data.replace(b'<c r="B2"><f>1/0</f><v></v>', b'<c r="B2" t="e"><f>1/0</f><v>#DIV/0!</v>')
+                    data = data.replace(b"<f>1-1</f><v></v>", b"<f>1-1</f><v>0</v>")
+                updated.writestr(item, data)
+        cached.replace(book)
+        self.assertEqual(self.execute()["status"], "failed")
+        job["formula_policy"] = "cached_or_blank"
+        result = self.execute()
+        self.assertEqual(result["status"], "warning", result["failures"])
+        self.assertEqual(result["metadata"][0]["status"], "success")
+        self.assertEqual(len(result["warnings"]), 2)
+        self.assertIn("CAT_LOSSES!I521", " ".join(result["warnings"]))
+        outputs = result["files"][0]["outputs"]
+        by_sheet = {output["selector"]: output for output in outputs}
+        first, second, third = by_sheet["Mapping_Balancesheet"], by_sheet["CAT_LOSSES"], by_sheet["OUTLIERS"]
+        self.assertEqual(self.read_csv(first["path"])[1:], [
+            ["0012", "", "0", "false", "NA", book.name], ["003", "", "1.5", "true", "NULL", book.name]])
+        self.assertEqual(first["excel_issues"], {"cell_errors": {"count": 2, "examples": [
+            "Mapping_Balancesheet!B2", "Mapping_Balancesheet!B3"]}})
+        self.assertEqual(self.read_csv(second["path"])[1:], [["001"] + [""] * 8 + [book.name]])
+        self.assertEqual(second["excel_issues"]["missing_cache"]["count"], 1)
+        self.assertNotIn("excel_issues", third)
+        self.assertEqual(self.read_csv(third["path"])[1], ["0000", book.name])
+        self.assertEqual(next(iter(self.history().values()))["last_success"]["outputs"], outputs)
+        self.assertEqual(self.execute()["skipped"], 1)
+
+    def test_xlsx_cached_or_blank_limits_examples_and_reprocesses_corrections(self):
+        self.add_job("xlsx-to-csv", formula_policy="cached_or_blank")
+        self.workbook(sheets={"BASE": [["Codigo", "Valor"]] + [[i, "=1/0"] for i in range(10)] + [["", "=1/0"]]})
+        result = self.execute()
+        output = result["files"][0]["outputs"][0]
+        self.assertEqual(output["record_count"], 10)
+        self.assertEqual(output["excel_issues"]["missing_cache"],
+                         {"count": 11, "examples": [f"BASE!B{i}" for i in range(2, 7)]})
+        self.workbook(sheets={"BASE": [["Codigo", "Valor"], [1, 42]]})
+        fixed = self.execute()
+        self.assertEqual(fixed["status"], "success", fixed["failures"])
+        self.assertEqual(fixed["reprocessed"], 1)
+        self.assertEqual(self.read_csv(output["path"])[1][:2], ["1", "42"])
+
+    def test_xlsx_cached_or_blank_still_rejects_invalid_headers(self):
+        self.add_job("xlsx-to-csv", formula_policy="cached_or_blank")
+        for header in ("#REF!", "=1+1"):
+            with self.subTest(header=header):
+                self.workbook(sheets={"BASE": [[header], ["001"]]})
+                result = self.execute()
+                self.assertIn("BASE!A1", result["failures"][0]["error"])
+                self.assertEqual(result["outputs"], [])
+
     def test_xlsx_explicit_identifier_format(self):
         self.add_job("xlsx-to-csv", column_formats={"Codigo": "00000"})
         self.workbook(sheets={"BASE": [["Codigo", "Texto"], [12, "NULL"]]})

@@ -177,7 +177,7 @@
       "tabs": ["Mapping_Balancesheet", "Mapping_MBM"],
       "prefix": "BRA_",
       "have_mes_ref": false,
-      "formula_policy": "cached",
+      "formula_policy": "cached_or_blank",
       "column_formats": {}
     },
     {
@@ -187,7 +187,7 @@
       "tabs": ["RESERVING_CLASS_APOLICE", "CAT_LOSSES", "OUTLIERS", "GRUPO_RAMO_MIGRACAO", "RESERVING_CLASS_CONTRATO"],
       "prefix": "BRA_MAP_",
       "have_mes_ref": false,
-      "formula_policy": "cached",
+      "formula_policy": "cached_or_blank",
       "column_formats": {}
     },
     {
@@ -273,7 +273,7 @@
       "tabs": ["Mapping_Balancesheet_BRE", "Mapping_MBM"],
       "prefix": "BRE_",
       "have_mes_ref": false,
-      "formula_policy": "cached",
+      "formula_policy": "cached_or_blank",
       "column_formats": {}
     },
     {
@@ -283,7 +283,7 @@
       "tabs": ["RESERVING_CLASS_APOLICE", "CAT_LOSSES", "OUTLIERS", "GRUPO_RAMO_MIGRACAO", "RESERVING_CLASS_CONTRATO"],
       "prefix": "BRE_MAP_",
       "have_mes_ref": false,
-      "formula_policy": "cached",
+      "formula_policy": "cached_or_blank",
       "column_formats": {}
     },
     {

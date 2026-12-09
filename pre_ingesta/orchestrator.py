@@ -365,6 +365,13 @@ class Runner:
                                          **({"header_template": str(template)} if template else {})})
             self.event("publish", reason, job, source, outputs=final, status="success")
             for output in final:
+                if output.get("excel_issues"):
+                    labels = {"cell_errors": "erros do Excel", "missing_cache": "fórmulas sem resultado salvo"}
+                    details = [
+                        f"{labels[kind]} = {stats['count']} ({', '.join(stats['examples'])})"
+                        for kind, stats in output["excel_issues"].items()
+                    ]
+                    self.warn(f"{job['id']} — campos em branco na aba {output['selector']} — " + " | ".join(details), job)
                 if output.get("unmapped_bytes"):
                     self.warn(f"{input_path}: bytes sem caractere em Windows-1252 preservados como U+00XX "
                               f"(ocorrências por byte: {output['unmapped_bytes']})", job)

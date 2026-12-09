@@ -119,18 +119,21 @@ O catálogo inclui as saídas vazias. Para TXT mensal declarado como `has_header
 
 ### Excel
 
-O conversor usa `pandas.ExcelFile` e `pandas.read_excel` com o motor openpyxl para carregar cada aba selecionada do XLSX. O openpyxl também lê as células para aplicar a política de fórmulas do job. A largura inclui as colunas com dados em qualquer linha. Quando falta um título na primeira linha, a coluna recebe o nome posicional do fluxo, como `coluna_3`. Para processar um arquivo `.xls`, salve-o primeiro como `.xlsx`.
+O conversor usa `pandas.ExcelFile` com o motor openpyxl para carregar cada aba selecionada do XLSX. A largura inclui as colunas com dados em qualquer linha. Quando falta um título na primeira linha, a coluna recebe o nome posicional do fluxo, como `coluna_3`. Para processar um arquivo `.xls`, salve-o primeiro como `.xlsx`.
 
-`formula_policy`:
+Cada job define como tratar fórmulas e erros em `formula_policy`.
 
-- `"reject"` (padrão): qualquer fórmula nas linhas selecionadas é erro.
-- `"cached"`: usa o valor armazenado no XLSX; fórmula sem cache é erro. **A biblioteca não recalcula fórmulas** nem consegue provar que o cache está atualizado. Recalcule e salve no Excel antes de exportar. Fórmulas em cabeçalhos são sempre rejeitadas.
+- `"reject"` (padrão) rejeita fórmulas e células com erro.
+- `"cached"` usa o resultado salvo no XLSX e interrompe a conversão se faltar o resultado ou se houver erro em uma célula.
+- `"cached_or_blank"` usa o resultado salvo quando disponível. Nas linhas de dados, erros do Excel como `#N/A` e `#DIV/0!` e fórmulas sem resultado salvo viram campos vazios. A publicação segue com um aviso por aba afetada. O resumo e o histórico registram em `excel_issues` a contagem por motivo e até cinco endereços por motivo, como `CAT_LOSSES!I521`.
+
+Todas as opções rejeitam fórmulas e erros no cabeçalho. O conversor não recalcula fórmulas nem verifica se o resultado salvo está atualizado. Para preencher valores ausentes, corrija ou recalcule a planilha no Excel, salve e execute o fluxo novamente.
 
 Texto permanece texto, inclusive códigos com zeros à esquerda e os literais `NA` e `NULL`. Células vazias viram campos vazios, booleanos viram `true`/`false` e datas/horas nativas usam ISO. Números usam a representação entregue pela biblioteca. **Precisão ou zeros já perdidos em células numéricas não podem ser recuperados**. Formatação visual monetária não é aplicada automaticamente.
 
 Para identificadores numéricos cuja largura é conhecida, pode-se declarar `"column_formats": {"Codigo": "000000"}`. Chaves são cabeçalhos **originais**, a regra se aplica a cada aba selecionada e exige que a coluna exista em cada uma delas; use jobs separados quando as estruturas diferirem. A máscara só preenche inteiros não negativos com zeros à esquerda; não trunca valores nem recupera dígitos perdidos. Valores textuais são preservados. Outros formatos são rejeitados. Para valores monetários exatos, prefira células textuais na origem e override `String` nos metadados.
 
-Uma aba apenas com cabeçalho gera CSV válido com zero registros. Uma aba sem cabeçalho utilizável falha. Linhas Excel totalmente vazias são ignoradas. Células com erro Excel falham, em vez de exportar silenciosamente um resultado incompleto.
+Uma aba apenas com cabeçalho gera CSV válido com zero registros. Uma aba sem cabeçalho utilizável falha. Linhas totalmente vazias após a conversão são ignoradas.
 
 ### MDB em Windows
 

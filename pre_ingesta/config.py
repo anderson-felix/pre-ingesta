@@ -205,8 +205,8 @@ def load_config(path):
                 job["tabs"] = tabs
             if section == "xlsx-to-csv":
                 job.setdefault("formula_policy", "reject")
-                if job["formula_policy"] not in ("reject", "cached"):
-                    raise ValueError("formula_policy: use reject ou cached")
+                if job["formula_policy"] not in ("reject", "cached", "cached_or_blank"):
+                    raise ValueError("formula_policy: use reject, cached ou cached_or_blank")
                 formats = job.setdefault("column_formats", {})
                 require(formats, dict, "column_formats")
                 if any(type(k) is not str or type(v) is not str or not re.fullmatch(r"0+", v) for k, v in formats.items()):
