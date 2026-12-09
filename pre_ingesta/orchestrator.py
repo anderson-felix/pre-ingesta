@@ -412,11 +412,21 @@ class Runner:
                                              for p in entry.get("legacy_paths", [])} - owners.keys()
         confirmed = {canonical(o["path"]): o["fingerprint"] for key in self.confirmed_keys
                      for o in self.history.entry(key)["last_success"]["outputs"] if o.get("fingerprint")}
-        converted = {canonical(o["path"]): o.get("control_columns", [self.settings["source_filename_column"]] +
-                     ([self.settings["mes_ref_column"]] if entry.get("last_success", {}).get("effective_config", {}).get("have_mes_ref") else []))
-                     for key, entry in self.history.data["entries"].items()
-                     for o in entry.get("last_success", {}).get("outputs", [])
-                     if owners.get(canonical(o["path"])) == key and (entry["last_success"].get("processor") != "txt-tunnel" or o.get("header_sha256"))}
+        publications = {}
+        for key, entry in self.history.data["entries"].items():
+            success = entry.get("last_success", {})
+            source_job = success.get("effective_config")
+            default_controls = [self.settings["source_filename_column"]]
+            if source_job and source_job.get("have_mes_ref"):
+                default_controls.append(self.settings["mes_ref_column"])
+            for output in success.get("outputs", []):
+                path = canonical(output["path"])
+                if owners.get(path) != key:
+                    continue
+                controls = None
+                if success.get("processor") != "txt-tunnel" or output.get("header_sha256"):
+                    controls = output.get("control_columns", default_controls)
+                publications[path] = (source_job, output.get("selector"), controls)
         for job in self.config["metadata-builder"]:
             target = Path(job["final_path"]) / job["output_filename"]
             try:
@@ -424,7 +434,7 @@ class Runner:
                               for scope in self.blocked_scopes for root in job["source_paths"])
                 with tempfile.TemporaryDirectory(prefix=".preingesta-metadata-", dir=job["final_path"]) as scratch:
                     temp = Path(scratch) / "metadata.csv"
-                    info = metadata.build(job, self.config, temp, converted, confirmed, partial)
+                    info = metadata.build(job, self.config, temp, publications, confirmed, partial)
                     self.history.register_metadata(target)
                     os.replace(temp, target)
                 for failure in info["unreadable"]:

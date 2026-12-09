@@ -68,7 +68,7 @@ Padrões sobrepostos para a mesma origem, nomes derivados em colisão, destinos 
 
 ### Seleção e nomes
 
-Excel e MDB geram um CSV por aba ou tabela. O nome começa com o `prefix` opcional seguido do nome da aba ou tabela. Com `have_mes_ref=true`, o fluxo acrescenta a competência antes de `.csv` usando `mes_ref_separator` (padrão `_`). Por exemplo, a aba `PREMIOS` com `"prefix": "BRA_"` gera `BRA_PREMIOS_202608.csv`. Com `have_mes_ref=false`, gera `BRA_PREMIOS.csv`. A coluna `nome_arquivo` identifica a origem completa, como `Base_RVNE_202608.xlsx`. No catálogo, `TableOrFileName` contém o nome publicado.
+Excel e MDB geram um CSV por aba ou tabela. O nome começa com o `prefix` opcional seguido do nome da aba ou tabela. Com `have_mes_ref=true`, o fluxo acrescenta a competência antes de `.csv` usando `mes_ref_separator` (padrão `_`). Por exemplo, a aba `PREMIOS` com `"prefix": "BRA_"` gera `BRA_PREMIOS_202608.csv` e aparece no catálogo como `BRA_PREMIOS`. Com `have_mes_ref=false`, gera `BRA_PREMIOS.csv`. A coluna `nome_arquivo` identifica a origem completa, como `Base_RVNE_202608.xlsx`.
 
 O prefixo é concatenado literalmente e pode ser omitido. Para prefixar o próprio catálogo, preencha `prefix` no job `metadata-builder`. Ao reprocessar uma origem do mesmo job que usava a convenção `arquivo__aba.csv`, o fluxo preserva os CSVs anteriores no destino para arquivamento manual. Depois de confirmar a nova publicação, o catálogo usa os novos nomes. Mudanças adicionais de prefixo ou seleção continuam sujeitas à verificação de saídas antigas.
 
@@ -205,7 +205,9 @@ As **seis colunas e sua ordem** permanecem:
 TableSchemaOrPath,TableOrFileName,ColumnName,DataType,OrdinalPosition,IsNullable
 ```
 
-Com uma única raiz e sem `schema_name`, o schema é o caminho relativo da pasta, com `.` para a raiz. Com várias raízes, o caminho começa no nome da pasta de origem, como `Mensal`, `Mappings` ou `Mappings/SUSEP`. Esse nome também participa de `file_pattern` em `txt_formats` e `overrides`, por exemplo `Mappings/*.txt`. Um `schema_name` explícito se aplica ao catálogo inteiro. `TableOrFileName` contém o nome real e `OrdinalPosition` começa em 1. Ao omitir `output_encoding` no job, vale `settings.output_encoding`.
+Com uma única raiz e sem `schema_name`, o schema é o caminho relativo da pasta, com `.` para a raiz. Com várias raízes, o caminho começa no nome da pasta de origem, como `Mensal`, `Mappings` ou `Mappings/SUSEP`. Esse nome também participa de `file_pattern` em `txt_formats` e `overrides`, por exemplo `Mappings/*.txt`. Um `schema_name` explícito se aplica ao catálogo inteiro. `OrdinalPosition` começa em 1. Ao omitir `output_encoding` no job, vale `settings.output_encoding`.
+
+Para arquivos mensais, `TableOrFileName` contém o nome-base com o prefixo do job, sem a competência e sem a extensão. Por exemplo, `BRA_SINISTROS_ATUARIAL_202608.csv` aparece como `BRA_SINISTROS_ATUARIAL`. Arquivos de jobs com `have_mes_ref=false` usam o nome completo. Para arquivos externos sem histórico do job, o catálogo reconhece um sufixo `YYYYMM` válido precedido de sublinhado ou espaço. Os padrões em `txt_formats` e `overrides` se aplicam ao caminho físico.
 
 O gerador remove acentos e caracteres especiais dos cabeçalhos e troca espaços e hífens por underscores. `txt_formats` é opcional. Uma declaração correspondente tem precedência sobre a detecção automática. Duas declarações para o mesmo arquivo geram erro. O padrão é comparado ao caminho relativo com `/` usando `fnmatchcase`.
 

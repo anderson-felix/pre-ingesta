@@ -132,7 +132,8 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), txt.read_bytes())
         catalog = Path(result["metadata"][0]["path"])
         self.assertEqual(catalog.name, "Catalogo_file_metadata.csv")
-        self.assertEqual({row[1] for row in self.read_csv(catalog)[1:]}, expected)
+        self.assertEqual({row[1] for row in self.read_csv(catalog)[1:]},
+                         {"BRA_Balancete", "XL-PREMIOS", "XL-SINISTROS", "FIPGRUPO_RAMOS", "FIPMOV_RAMOS", "TXT_Memoria.txt"})
         self.assertEqual(self.execute(mdb_backend=FakeMdb())["skipped"], 4)
 
     def test_empty_prefix_keeps_legacy_history_and_changed_prefix_uses_new_name(self):
@@ -186,6 +187,7 @@ class PipelineTests(unittest.TestCase):
         self.source("FIP_SUSEP_202603_BRA.csv")
         self.assertEqual(self.execute()["status"], "success")
         self.assertEqual(self.read_csv(self.root / "out/MENSAL/FIP_SUSEP_202603_BRA.csv")[1][-1], "202603")
+        self.assertEqual({row[1] for row in self.read_csv(self.root / "file_metadata.csv")[1:]}, {"FIP_SUSEP_BRA"})
 
     def test_global_mes_ref_rollover(self):
         self.cfg["settings"]["mes_ref"] = "202608"
@@ -203,6 +205,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([Path(p).name for p in second["outputs"]], ["BASE_202609.csv"])
         self.assertEqual(self.read_csv(second["outputs"][0])[1][-2:], ["BASE_202609.csv", "202609"])
         self.assertEqual(second["metadata"][0]["files"], 3)
+        self.assertEqual({row[1] for row in self.read_csv(self.root / "file_metadata.csv")[1:]}, {"BASE", "FIXO_202601.csv"})
         self.assertEqual(self.execute()["skipped"], 2)
         (self.root / "in/BASE_202609.csv").unlink()
         missing = self.execute()
@@ -357,8 +360,7 @@ class PipelineTests(unittest.TestCase):
             result = self.execute(mdb_backend=backend)
             self.assertEqual(result["status"], "success", result["failures"])
             names = {r[1] for r in self.read_csv(self.root / "file_metadata.csv")[1:]}
-            self.assertEqual(names, {"BRA_PREMIOS_202608.csv", "BRA_SINISTROS_202608.csv",
-                                     "GRUPO_RAMOS_202608.csv", "MOV_RAMOS_202608.csv"})
+            self.assertEqual(names, {"BRA_PREMIOS", "BRA_SINISTROS", "GRUPO_RAMOS", "MOV_RAMOS"})
             self.assertEqual({p: p.read_bytes() for p in old_bytes}, old_bytes)
         self.assertEqual(result["skipped"], 2)
 
@@ -378,6 +380,7 @@ class PipelineTests(unittest.TestCase):
         result = self.execute()
         self.assertEqual(result["status"], "success", result["failures"])
         self.assertEqual(output.read_bytes(), real.read_bytes())
+        self.assertEqual({row[1] for row in self.read_csv(self.root / "file_metadata.csv")[1:]}, {"TXT_Memoria"})
 
     def test_no_matching_template_and_nonmonthly_job(self):
         self.cfg["settings"]["mes_ref"] = "202608"
@@ -494,7 +497,6 @@ class PipelineTests(unittest.TestCase):
 
     def test_literal_month_separator_and_legacy_default(self):
         self.cfg["settings"]["mes_ref"] = "202608"
-        self.cfg["metadata-builder"] = []
         for index, (separator, base) in enumerate([("[+]", "literal"), ("", "junto"), ("--", "duplo"),
                                                    (" ", "Antigo_202605"), ("_", "Normal")]):
             name = base.split("_")[0]
@@ -504,6 +506,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "success", result["failures"])
         self.assertEqual({Path(p).name for p in result["outputs"]}, {"literal[+]202608.csv", "junto202608.csv",
                          "duplo--202608.csv", "Antigo 202608.csv", "Normal_202608.csv"})
+        self.assertEqual({row[1] for row in self.read_csv(self.root / "file_metadata.csv")[1:]},
+                         {"literal", "junto", "duplo", "Antigo", "Normal"})
         for file in result["files"]:
             old = Path(file["header_template"])
             old.with_name(old.name.replace("202607", "202608")).write_bytes(old.read_bytes())
@@ -533,6 +537,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.execute()["metadata"][0]["files"], 3)
         self.assertEqual({r[0] for r in self.read_csv(self.root / "file_metadata.csv")[1:]}, {"Unico"})
 
+    def test_metadata_recognizes_external_monthly_filenames(self):
+        root = self.root / "out"
+        root.mkdir()
+        for name in ("BRA_SINISTROS_ATUARIAL_202608.csv", "Memória 202607.txt", "Codigo_202613.csv"):
+            (root / name).write_text("Valor\n42\n", encoding="utf-8")
+        self.assertEqual(self.execute()["metadata"][0]["status"], "success")
+        rows = self.read_csv(self.root / "file_metadata.csv")[1:]
+        self.assertCountEqual([row[1] for row in rows], ["BRA_SINISTROS_ATUARIAL", "Memória", "Codigo_202613.csv"])
+
     def test_multi_root_partial_catalog_and_txt_format_from_second_root(self):
         self.cfg["settings"]["mes_ref"] = "202608"
         job = self.cfg["metadata-builder"][0]
@@ -553,7 +566,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["metadata"][0]["status"], "partial", result["failures"])
         self.assertEqual((self.root / "Mappings/Mapa 202608.txt").read_text(encoding="cp1252"), "Código|Valor\n")
         rows = self.read_csv(self.root / "file_metadata.csv")[1:]
-        self.assertEqual({(r[0], r[1]) for r in rows}, {("Mensal", "Mov_202608.csv"), ("Mappings", "Mapa 202608.txt")})
+        self.assertEqual({(r[0], r[1]) for r in rows}, {("Mensal", "Mov"), ("Mappings", "Mapa")})
 
     def test_metadata_source_paths_validation(self):
         job = self.cfg["metadata-builder"][0]
@@ -963,7 +976,7 @@ class PipelineTests(unittest.TestCase):
         meta = result["metadata"][0]
         self.assertEqual((meta["status"], meta["files"]), ("partial", 3), result["failures"])
         self.assertEqual({row[1] for row in self.read_csv(meta["path"])[1:]},
-                         {"BASE_202601.csv", "BRE_202601.csv", "nota.txt"})
+                         {"BASE", "BRE", "nota.txt"})
         recovered = self.execute(mdb_backend=FakeMdb())
         self.assertEqual(recovered["metadata"][0]["status"], "partial")
         self.assertEqual(recovered["metadata"][0]["files"], 5)

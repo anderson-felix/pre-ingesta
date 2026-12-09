@@ -11,7 +11,7 @@ from datetime import datetime
 import chardet
 import pandas as pd
 
-from .common import canonical, fingerprint
+from .common import canonical, fingerprint, month_pattern, safe_component, valid_mes_ref
 from .discovery import excluded
 from .paths import absolute_path
 
@@ -143,7 +143,35 @@ def file_rules(job, relative, headers, control_columns):
     return rules
 
 
-def processar_arquivo(path, relative, schema, job, converted, fmt, **read_options):
+def catalog_name(path, source_job, selector):
+    if source_job is None:
+        # Arquivos externos não têm job no histórico. Reconhece o sufixo mensal convencional.
+        match = re.fullmatch(r"(.+)[_ ]([0-9]{6})", path.stem)
+        if match and valid_mes_ref(match[2]):
+            return match[1]
+        return path.name
+    if not source_job.get("have_mes_ref"):
+        return path.name
+
+    prefix = source_job.get("prefix", "")
+    if selector is not None:
+        return prefix + safe_component(selector)
+
+    stem = path.stem.removeprefix(prefix)
+    match = re.search(month_pattern(source_job), stem)
+    if match is None or not valid_mes_ref(match.group("mes_ref")):
+        return path.name
+    start, end = match.span("mes_ref")
+    left, right = stem[:start], stem[end:]
+    separator = source_job.get("mes_ref_separator", "_")
+    if left:
+        left = left.removesuffix(separator) if left.endswith(separator) else left.rstrip(" _.-")
+    else:
+        right = right.removeprefix(separator) if right.startswith(separator) else right.lstrip(" _.-")
+    return prefix + left + right
+
+
+def processar_arquivo(path, relative, schema, table_name, job, converted, fmt, **read_options):
     if fmt and not fmt["has_header"]:
         read_options.update(header=None, names=fmt["fields"])
     evidence = None
@@ -160,7 +188,7 @@ def processar_arquivo(path, relative, schema, job, converted, fmt, **read_option
     records = []
     for ordinal, item in enumerate(evidence or [], 1):
         dtype, nullable = item.result()
-        records.append([schema, path.name, item.name, dtype, ordinal, nullable])
+        records.append([schema, table_name, item.name, dtype, ordinal, nullable])
     return records
 
 
@@ -169,10 +197,11 @@ def catalog_path(path, root, job):
     return path.relative_to(base)
 
 
-def inspect_file(path, root, job, converted):
+def inspect_file(path, root, job, source_job, selector, converted):
     location = catalog_path(path, root, job)
     relative = location.as_posix()
     schema = job.get("schema_name", location.parent.as_posix())
+    table_name = catalog_name(path, source_job, selector)
     if path.suffix.lower() == ".txt":
         matches = [f for f in job["txt_formats"] if fnmatch.fnmatchcase(relative, f["file_pattern"])]
         if len(matches) > 1:
@@ -181,7 +210,7 @@ def inspect_file(path, root, job, converted):
             fmt = matches[0]
             if converted is not None:
                 fmt = fmt | {"has_header": True}
-            return processar_arquivo(path, relative, schema, job, converted, fmt,
+            return processar_arquivo(path, relative, schema, table_name, job, converted, fmt,
                                      sep=fmt["delimiter"], encoding=fmt["encoding"])
 
     detected = detectar_encoding(path, job["sample_bytes"])
@@ -191,10 +220,10 @@ def inspect_file(path, root, job, converted):
         encodings.insert(0, detected)
     for enc in dict.fromkeys(encodings):
         try:
-            return processar_arquivo(path, relative, schema, job, converted, None, encoding=enc, sep=sep)
+            return processar_arquivo(path, relative, schema, table_name, job, converted, None, encoding=enc, sep=sep)
         except UnicodeDecodeError:
             continue
-    return processar_arquivo(path, relative, schema, job, converted, None, encoding=detected,
+    return processar_arquivo(path, relative, schema, table_name, job, converted, None, encoding=detected,
                              encoding_errors="replace", sep=sep)
 
 
@@ -220,7 +249,7 @@ def catalog_roots(job):
     return sorted(map(absolute_path, job["source_paths"]), key=lambda p: -len(p.parts))
 
 
-def build(job, config, temp, converted_paths, confirmed, partial):
+def build(job, config, temp, publications, confirmed, partial):
     roots = catalog_roots(job)
     eligible = confirmed if partial else None
     files = catalog_files(roots, config, job, eligible)
@@ -228,7 +257,7 @@ def build(job, config, temp, converted_paths, confirmed, partial):
     records, unreadable = {}, []
     for key, (path, root) in files.items():
         try:
-            records[key] = list(inspect_file(path, root, job, converted_paths.get(key)))
+            records[key] = list(inspect_file(path, root, job, *publications.get(key, (None, None, None))))
         except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError, OSError) as exc:
             unreadable.append(f"{path}: {exc}")
     if partial or unreadable:
