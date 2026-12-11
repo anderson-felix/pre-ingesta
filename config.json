@@ -315,13 +315,26 @@
   ],
   "metadata-builder": [
     {
-      "id": "metadata_self_ingesta",
+      "id": "metadata_self_ingesta_txt",
       "source_paths": [
         "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
         "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings"
       ],
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Self_Ingesta",
-      "output_filename": "file_metadata.csv"
+      "output_filename": "txt_file_metadata.csv",
+      "extensions": [".txt"],
+      "allow_empty": true
+    },
+    {
+      "id": "metadata_self_ingesta_csv",
+      "source_paths": [
+        "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
+        "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings"
+      ],
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Self_Ingesta",
+      "output_filename": "csv_file_metadata.csv",
+      "extensions": [".csv"],
+      "allow_empty": true
     }
   ]
 }

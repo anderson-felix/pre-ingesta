@@ -56,11 +56,13 @@
   ],
   "metadata-builder": [
     {
-      "id": "metadata_self_ingesta",
+      "id": "metadata_self_ingesta_txt",
       "prefix": "",
       "source_path": "./examples/output/FILES",
       "final_path": "./examples/output",
-      "output_filename": "file_metadata.csv",
+      "output_filename": "txt_file_metadata.csv",
+      "extensions": [".txt"],
+      "allow_empty": true,
       "txt_formats": [
         {
           "file_pattern": "MENSAL/*.txt",
@@ -68,7 +70,15 @@
           "delimiter": ";",
           "has_header": true
         }
-      ],
+      ]
+    },
+    {
+      "id": "metadata_self_ingesta_csv",
+      "source_path": "./examples/output/FILES",
+      "final_path": "./examples/output",
+      "output_filename": "csv_file_metadata.csv",
+      "extensions": [".csv"],
+      "allow_empty": true,
       "overrides": [
         {
           "file_pattern": "MENSAL/balancete_*.csv",

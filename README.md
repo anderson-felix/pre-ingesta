@@ -60,7 +60,7 @@ Em Windows, caminhos de unidade e UNC são preservados, sem conversão manual de
 
 Uma única barra inicial após decodificar o JSON (`\servidor\share`) não é UNC: é um caminho enraizado sem unidade. Esse formato, assim como `C:pasta`, é rejeitado para evitar resolução no lugar errado. O prefixo longo Windows `\\?\C:\...` ou `\\?\UNC\servidor\share\...` é aceito; o `?` desse prefixo não conta como glob. Um curinga real no destino continua proibido e a mensagem de erro identifica seção, ID e caminho.
 
-Na configuração operacional, o MDB `FIP_BRA_202608_30092026.mdb` usa a regex `^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$` para obter **202608**. O job de metadados reúne os CSV e TXT de `Mensal` e `Mappings` em `Self_Ingesta/file_metadata.csv`.
+Na configuração operacional, o MDB `FIP_BRA_202608_30092026.mdb` usa a regex `^FIP_BRA_(?P<mes_ref>[0-9]{6})_[0-9]{8}$` para obter **202608**. O fluxo cataloga os arquivos finais de `Mensal` e `Mappings` por extensão. Em `Self_Ingesta`, `txt_file_metadata.csv` descreve os arquivos TXT e `csv_file_metadata.csv` descreve os arquivos CSV, incluindo os gerados a partir de Excel e MDB.
 
 Origem e destino equivalentes são rejeitados. Arquivos temporários do Excel (`~$`), diretórios/arquivos `.preingesta-*`, arquivos `.tmp`, `.lock`, `.partial`, `.staging`, logs, histórico, metadados atuais e anteriormente registrados e todas as pastas de saída dos conversores são excluídos da descoberta de fontes. Pastas de logs e histórico devem ficar fora dos destinos de dados. Mantenha diretórios de entrada separados dos finais.
 
@@ -194,6 +194,8 @@ Uma queda abrupta pode deixar `.preingesta-run.lock`, `<history_path>.lock` e, n
 ## Metadados e contrato da self-ingesta
 
 Cada job grava um catálogo em `final_path/output_filename`. Para ler várias pastas, use `"source_paths": ["./Mensal", "./Mappings"]`. Para uma única pasta, a chave `source_path` continua disponível. Os caminhos relativos partem do diretório do JSON. Todas as pastas seguem as opções `recursive` (padrão `true`) e `extensions` (padrão CSV e TXT). Se as pastas se sobrepõem, cada arquivo entra uma vez e a raiz mais específica define seu caminho no catálogo.
+
+Os dois jobs usam `allow_empty: true` para gerar o catálogo só com o cabeçalho quando a leitura completa das pastas encontra zero arquivos da extensão selecionada. O padrão para outros jobs é `false`.
 
 O gerador usa `chardet` nos primeiros `sample_bytes` bytes (50.000 por padrão) e `csv.Sniffer` para detectar vírgula, ponto e vírgula, tabulação ou barra vertical. O notebook usa vírgula como fallback. Arquivos temporários, metadados e diretórios de staging ficam fora do catálogo.
 

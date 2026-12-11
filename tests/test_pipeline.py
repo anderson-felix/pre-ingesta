@@ -546,6 +546,23 @@ class PipelineTests(unittest.TestCase):
         rows = self.read_csv(self.root / "file_metadata.csv")[1:]
         self.assertCountEqual([row[1] for row in rows], ["BRA_SINISTROS_ATUARIAL", "Memória", "Codigo_202613.csv"])
 
+    def test_empty_txt_catalog_has_header_and_unreadable_txt_preserves_previous_catalog(self):
+        job = self.cfg["metadata-builder"][0]
+        job.update(extensions=[".txt"], allow_empty=True, output_filename="txt_file_metadata.csv")
+        self.add_job()
+        self.source()
+        self.assertEqual(self.execute()["status"], "success")
+        catalog = self.root / "txt_file_metadata.csv"
+        self.assertEqual(self.read_csv(catalog), [COLUMNS])
+
+        txt = self.root / "out/MENSAL/Nota.txt"
+        txt.write_text("Valor\n42\n", encoding="utf-8")
+        self.assertEqual(self.execute()["status"], "success")
+        previous = catalog.read_bytes()
+        txt.write_bytes(b"")
+        self.assertEqual(self.execute()["metadata"][0]["status"], "failed")
+        self.assertEqual(catalog.read_bytes(), previous)
+
     def test_multi_root_partial_catalog_and_txt_format_from_second_root(self):
         self.cfg["settings"]["mes_ref"] = "202608"
         job = self.cfg["metadata-builder"][0]

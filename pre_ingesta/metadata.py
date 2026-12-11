@@ -265,7 +265,7 @@ def build(job, config, temp, publications, confirmed, partial):
         if any(before[key] != confirmed[key] for key in records):
             raise ValueError("Arquivo alterado após a confirmação da publicação; versão anterior preservada")
     rows = [row for file_rows in records.values() for row in file_rows]
-    if not rows:
+    if not rows and (not job["allow_empty"] or files or partial):
         reason = "Nenhum CSV/TXT legível com publicação confirmada" if partial or unreadable else "Nenhum CSV/TXT final encontrado"
         raise ValueError(f"{reason} em {', '.join(map(str, roots))}" + ("; " + "; ".join(unreadable) if unreadable else ""))
     settings = config["settings"]

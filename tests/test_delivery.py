@@ -1,6 +1,7 @@
 """Valida a configuração entregue e executa as células do notebook com o demo em /tmp."""
 
 import contextlib
+import csv
 import io
 import json
 import os
@@ -37,9 +38,17 @@ class DeliveryTests(unittest.TestCase):
                         exec(compile("".join(cell["source"]), "index.ipynb", "exec"), namespace)
                 self.assertEqual(first["status"], "success")
                 self.assertEqual(first["first_processed"], 4)
-                self.assertEqual(first["metadata"][0]["files"], 5)
-                self.assertEqual(namespace["summary"]["skipped"], 4)
-                self.assertEqual(namespace["summary"]["metadata"][0]["files"], 5)
+                second = namespace["summary"]
+                self.assertEqual(second["status"], "success")
+                self.assertEqual(second["skipped"], 4)
+                expected = {"txt_file_metadata.csv": {"Memoria_calculo_emitidas_202601.txt"},
+                            "csv_file_metadata.csv": {"balancete", "BASE_PREMIOS", "BASE_SINISTROS", "GRUPO_RAMOS.csv"}}
+                for summary in (first, second):
+                    self.assertEqual({Path(m["path"]).name: m["files"] for m in summary["metadata"]},
+                                     {name: len(tables) for name, tables in expected.items()})
+                for name, tables in expected.items():
+                    with (root / "examples/output" / name).open(encoding="utf-8", newline="") as stream:
+                        self.assertEqual({row["TableOrFileName"] for row in csv.DictReader(stream)}, tables)
             finally:
                 os.chdir(cwd)
 

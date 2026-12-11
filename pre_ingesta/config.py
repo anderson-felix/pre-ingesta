@@ -161,7 +161,7 @@ def load_config(path):
                 extra |= {"formula_policy", "column_formats"} if section == "xlsx-to-csv" else {"mdb_architecture", "mdb_providers"}
             elif section == "metadata-builder":
                 extra |= {"source_paths", "output_filename", "schema_name", "extensions", "sample_bytes", "recursive",
-                          "output_encoding", "txt_formats", "overrides"}
+                          "output_encoding", "txt_formats", "overrides", "allow_empty"}
             unknown(job, common | extra, section)
             text(job.get("id"), f"{section}.id")
             prefix = job.get("prefix")
@@ -242,6 +242,7 @@ def _metadata_options(job):
     if "schema_name" in job:
         text(job["schema_name"], "metadata-builder.schema_name")
     require(job.setdefault("recursive", True), bool, "metadata-builder.recursive")
+    require(job.setdefault("allow_empty", False), bool, "metadata-builder.allow_empty")
     if require(job.setdefault("sample_bytes", 50_000), int, "metadata-builder.sample_bytes") < 1:
         raise ValueError("metadata-builder.sample_bytes deve ser positivo")
     extensions = require(job.setdefault("extensions", [".csv", ".txt"]), list, "metadata-builder.extensions")
