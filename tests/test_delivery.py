@@ -42,7 +42,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(second["status"], "success")
                 self.assertEqual(second["skipped"], 4)
                 expected = {"txt_file_metadata.csv": {"Memoria_calculo_emitidas_202601.txt"},
-                            "csv_file_metadata.csv": {"balancete", "BASE_PREMIOS", "BASE_SINISTROS", "GRUPO_RAMOS.csv"}}
+                            "csv_file_metadata.csv": {"balancete.csv", "BASE_PREMIOS.csv", "BASE_SINISTROS.csv", "GRUPO_RAMOS.csv"}}
                 for summary in (first, second):
                     self.assertEqual({Path(m["path"]).name: m["files"] for m in summary["metadata"]},
                                      {name: len(tables) for name, tables in expected.items()})

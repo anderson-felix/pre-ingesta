@@ -9,17 +9,17 @@ import tempfile
 import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .paths import absolute_path, path_identity
 
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 PROCESSOR_VERSIONS = {
-    "csv-encoding-conversor": "1.0.0",
-    "xlsx-to-csv": "1.2.0",
-    "mdb-to-csv": "1.2.0",
-    "txt-tunnel": "1.0.0",
+    "csv-encoding-conversor": "1.1.0",
+    "xlsx-to-csv": "1.3.0",
+    "mdb-to-csv": "1.3.0",
+    "txt-tunnel": "1.1.0",
 }
 
 
@@ -80,6 +80,16 @@ def safe_component(name):
     if not value or value in {".", ".."}:
         raise ValueError(f"Nome de aba/tabela não produz nome válido: {name!r}")
     return value
+
+
+def output_filename(stem, extension):
+    """Limpa o nome-base completo, preservando o ponto apenas na extensão."""
+    text = unicodedata.normalize("NFKD", stem)
+    text = re.sub(r"[^a-zA-Z0-9_\s]", "", text)
+    name = re.sub(r"\s+", "_", text.strip())
+    if not name.strip("_") or PureWindowsPath(name + extension).is_reserved():
+        raise ValueError(f"Nome de arquivo inválido após normalização: {stem!r}")
+    return name + extension
 
 
 def valid_mes_ref(value):
@@ -151,7 +161,7 @@ def write_converted(target, header, rows, source, job, settings):
     final_header = [names[i] for i in business] + list(expected)
     count = 0
     with open(target, "w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream, lineterminator="\n")
+        writer = csv.writer(stream, delimiter=",", quoting=csv.QUOTE_ALL, lineterminator="\n")
         writer.writerow(final_header)
         for row in rows:
             if len(row) != len(header):

@@ -7,11 +7,12 @@ import re
 import unicodedata
 import warnings
 from datetime import datetime
+from pathlib import Path
 
 import chardet
 import pandas as pd
 
-from .common import canonical, fingerprint, month_pattern, safe_component, valid_mes_ref
+from .common import canonical, fingerprint, month_pattern, output_filename, valid_mes_ref
 from .discovery import excluded
 from .paths import absolute_path
 
@@ -143,24 +144,25 @@ def file_rules(job, relative, headers, control_columns):
     return rules
 
 
-def catalog_name(path, source_job, selector):
+def catalog_name(path, source_job, selector, source_name=None):
     if source_job is None:
         # Arquivos externos não têm job no histórico. Reconhece o sufixo mensal convencional.
         match = re.fullmatch(r"(.+)[_ ]([0-9]{6})", path.stem)
         if match and valid_mes_ref(match[2]):
-            return match[1]
-        return path.name
+            return output_filename(match[1], path.suffix)
+        return output_filename(path.stem, path.suffix)
     if not source_job.get("have_mes_ref"):
-        return path.name
+        return output_filename(path.stem, path.suffix)
 
     prefix = source_job.get("prefix", "")
     if selector is not None:
-        return prefix + safe_component(selector)
+        return output_filename(prefix + selector, path.suffix)
 
-    stem = path.stem.removeprefix(prefix)
+    # A regex e o separador mensal descrevem o nome original, antes da limpeza.
+    stem = Path(source_name).stem if source_name else path.stem.removeprefix(prefix)
     match = re.search(month_pattern(source_job), stem)
     if match is None or not valid_mes_ref(match.group("mes_ref")):
-        return path.name
+        return output_filename(path.stem, path.suffix)
     start, end = match.span("mes_ref")
     left, right = stem[:start], stem[end:]
     separator = source_job.get("mes_ref_separator", "_")
@@ -168,7 +170,7 @@ def catalog_name(path, source_job, selector):
         left = left.removesuffix(separator) if left.endswith(separator) else left.rstrip(" _.-")
     else:
         right = right.removeprefix(separator) if right.startswith(separator) else right.lstrip(" _.-")
-    return prefix + left + right
+    return output_filename(prefix + left + right, path.suffix)
 
 
 def processar_arquivo(path, relative, schema, table_name, job, converted, fmt, **read_options):
@@ -197,11 +199,11 @@ def catalog_path(path, root, job):
     return path.relative_to(base)
 
 
-def inspect_file(path, root, job, source_job, selector, converted):
+def inspect_file(path, root, job, source_job, selector, converted, source_name=None, pipe_txt=False):
     location = catalog_path(path, root, job)
     relative = location.as_posix()
     schema = job.get("schema_name", location.parent.as_posix())
-    table_name = catalog_name(path, source_job, selector)
+    table_name = catalog_name(path, source_job, selector, source_name)
     if path.suffix.lower() == ".txt":
         matches = [f for f in job["txt_formats"] if fnmatch.fnmatchcase(relative, f["file_pattern"])]
         if len(matches) > 1:
@@ -211,10 +213,10 @@ def inspect_file(path, root, job, source_job, selector, converted):
             if converted is not None:
                 fmt = fmt | {"has_header": True}
             return processar_arquivo(path, relative, schema, table_name, job, converted, fmt,
-                                     sep=fmt["delimiter"], encoding=fmt["encoding"])
+                                     sep="|" if pipe_txt else fmt["delimiter"], encoding=fmt["encoding"])
 
     detected = detectar_encoding(path, job["sample_bytes"])
-    sep = detectar_separador(path, detected)
+    sep = "|" if pipe_txt else detectar_separador(path, detected)
     encodings = ["utf-8", "utf-8-sig", "cp1252", "latin-1", detected]
     if detected.upper().startswith(("UTF-16", "UTF-32")):
         encodings.insert(0, detected)
@@ -270,7 +272,16 @@ def build(job, config, temp, publications, confirmed, partial):
         raise ValueError(f"{reason} em {', '.join(map(str, roots))}" + ("; " + "; ".join(unreadable) if unreadable else ""))
     settings = config["settings"]
     with open(temp, "w", encoding=job.get("output_encoding", settings["output_encoding"]), newline="") as stream:
-        pd.DataFrame(rows, columns=COLUMNS).to_csv(stream, index=False, sep=settings["output_delimiter"])
+        writer = csv.writer(stream, delimiter=settings["output_delimiter"], quoting=csv.QUOTE_NONE)
+        writer.writerow(COLUMNS)
+        for row in rows:
+            try:
+                writer.writerow(row)
+            except csv.Error as exc:
+                raise ValueError(
+                    f"Metadados de {row[0]!r}/{row[1]!r} contêm vírgula, aspas duplas ou quebra de linha "
+                    "em um campo que precisa ser gravado sem aspas."
+                ) from exc
         stream.flush()
         os.fsync(stream.fileno())
     after_files = catalog_files(roots, config, job, eligible)

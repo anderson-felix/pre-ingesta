@@ -27,6 +27,21 @@ def legacy_tab_output(output, record):
     return canonical(Path(job["final_path"]) / name) == canonical(output["path"])
 
 
+def renamed_output(old, record, outputs):
+    """Reconhece o nome anterior à limpeza para a mesma origem e seleção."""
+    selector = old.get("selector")
+    if not any(o["selector"] == selector for o in outputs):
+        return False
+    job = record["effective_config"]
+    source = Path(record.get("source_name") or record["source"])
+    stem, extension = source.stem, ".txt" if record["processor"] == "txt-tunnel" else ".csv"
+    if selector is not None:
+        month = mes_ref(source, job)
+        stem = safe_component(selector) + (job.get("mes_ref_separator", "_") + month if month else "")
+    name = job.get("prefix", "") + stem + extension
+    return canonical(Path(job["final_path"]) / name) == canonical(old["path"])
+
+
 class Runner:
     def __init__(self, config, mdb_backend=None):
         self.config = config
@@ -159,6 +174,10 @@ class Runner:
             for job in self.config[processor]:
                 month = self.settings.get("mes_ref") if job.get("have_mes_ref") else None
                 sig = signature(processor, job, self.settings)
+                if processor == "txt-tunnel":
+                    formats = [(m["source_paths"], m["recursive"], m["txt_formats"])
+                               for m in self.config["metadata-builder"] if ".txt" in m["extensions"] and m["txt_formats"]]
+                    sig = digest([sig, formats])
                 template = None
                 headers = None
                 try:
@@ -222,7 +241,11 @@ class Runner:
                         obsolete = {o["path"]: o for o in previous if canonical(o["path"]) not in expected and Path(o["path"]).exists()}
                         record = success or entry.get("last_attempt", {})
                         same_job = record.get("effective_config") == job
-                        legacy = [p for p, o in obsolete.items() if same_job and legacy_tab_output(o, record)]
+                        legacy = []
+                        if same_job:
+                            for path, old in obsolete.items():
+                                if legacy_tab_output(old, record) or renamed_output(old, record, outputs):
+                                    legacy.append(path)
                         for path in legacy:
                             del obsolete[path]
                         legacy.extend(entry.get("pending_publication", {}).get("legacy_paths", []))
@@ -327,7 +350,7 @@ class Runner:
                 if discover(job, processor, self.config):
                     raise ValueError("A origem da competência chegou durante a preparação; execute novamente")
             else:
-                prepared = prepare(source, processor, job, outputs, stage, self.settings, self.backend)
+                prepared = prepare(source, processor, job, outputs, stage, self.config, self.backend)
             if len(prepared) != len(outputs):
                 raise ValueError("Conjunto preparado incompleto")
             if fingerprint(input_path) != input_attrs:
@@ -426,7 +449,8 @@ class Runner:
                 controls = None
                 if success.get("processor") != "txt-tunnel" or output.get("header_sha256"):
                     controls = output.get("control_columns", default_controls)
-                publications[path] = (source_job, output.get("selector"), controls)
+                publications[path] = (source_job, output.get("selector"), controls,
+                                      success.get("source_name"), output.get("txt_delimiter") == "|")
         for job in self.config["metadata-builder"]:
             target = Path(job["final_path"]) / job["output_filename"]
             try:

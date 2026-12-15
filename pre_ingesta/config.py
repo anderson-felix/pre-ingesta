@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path, PureWindowsPath
 
-from .common import INVALID_FILENAME_CHARS, canonical, normalize_name, valid_mes_ref, within
+from .common import INVALID_FILENAME_CHARS, canonical, normalize_name, output_filename, valid_mes_ref, within
 from .paths import absolute_path, has_glob
 
 CONVERTERS = ("csv-encoding-conversor", "xlsx-to-csv", "mdb-to-csv", "txt-tunnel")
@@ -223,7 +223,7 @@ def load_config(path):
                 output = text(job.get("output_filename"), "output_filename")
                 if Path(output).name != output or "\\" in output or Path(output).suffix.lower() != ".csv":
                     raise ValueError("output_filename deve ser nome simples .csv")
-                job["output_filename"] = job.get("prefix", "") + output
+                job["output_filename"] = output_filename(job.get("prefix", "") + Path(output).stem, ".csv")
                 _metadata_options(job)
     # State/logs must not overlap data output directories.
     destinations = [j["final_path"] for sec in CONVERTERS for j in config[sec]]

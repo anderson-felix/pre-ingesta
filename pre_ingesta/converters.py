@@ -3,18 +3,18 @@
 import codecs
 import csv
 import fnmatch
+import io
 import json
 import math
 import os
 import re
-import shutil
 import subprocess
 from contextlib import closing
 from datetime import date, datetime, time
 from functools import partial
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
-from .common import csv_rows, mes_ref, safe_component, selected_names, write_converted
+from .common import csv_rows, mes_ref, output_filename, selected_names, write_converted
 
 
 class MdbBackend:
@@ -74,13 +74,9 @@ def plan(source, processor, job, scratch, mdb_backend, *, template=None):
     suffix = job.get("mes_ref_separator", "_") + month if month else ""
     result = []
     for selector in selectors:
-        if selector is not None:
-            name = f"{safe_component(selector)}{suffix}.csv"
-        else:
-            name = source.name if processor == "txt-tunnel" else source.stem + ".csv"
-        filename = job.get("prefix", "") + name
-        if selector is not None and PureWindowsPath(filename).is_reserved():
-            raise ValueError(f"Nome de saída reservado no Windows: {filename}")
+        stem = selector + suffix if selector is not None else source.stem
+        extension = ".txt" if processor == "txt-tunnel" else ".csv"
+        filename = output_filename(job.get("prefix", "") + stem, extension)
         result.append({"path": str(Path(job["final_path"]) / filename), "selector": selector})
     # Windows filenames are case insensitive even when a test runs elsewhere.
     names = [Path(o["path"]).name.casefold() for o in result]
@@ -194,8 +190,8 @@ def _excel_prepare(source, job, outputs, stage, settings):
     return results
 
 
-def _txt_template_header(template, output, config, temp):
-    from .metadata import catalog_path, catalog_roots, detectar_encoding, detectar_separador
+def _txt_format(output, config):
+    from .metadata import catalog_path, catalog_roots
 
     target = Path(output["path"])
     formats = []
@@ -211,27 +207,89 @@ def _txt_template_header(template, output, config, temp):
         fmt = formats[0]
         if any(other != fmt for other in formats[1:]):
             raise ValueError(f"Formatos TXT conflitantes para {target}")
-        encoding, delimiter = fmt["encoding"], fmt["delimiter"]
-    else:
-        fmt = None
-        encoding = detectar_encoding(template, 50_000)
-        delimiter = detectar_separador(template, encoding)
-    with temp.open("w", encoding=encoding, newline="") as stream:
-        if fmt and not fmt["has_header"]:
-            csv.writer(stream, delimiter=delimiter).writerow(fmt["fields"])
-        else:
-            with template.open(encoding=encoding, errors="surrogateescape", newline="") as original:
-                def header_lines():
-                    for line in original:
-                        stream.write(line)
-                        yield line
+        return fmt
+    return None
 
-                header, _ = csv_rows(header_lines(), delimiter)
-            if not any(name.strip() for name in header):
-                raise ValueError(f"Modelo TXT sem cabeçalho: {template}")
-            if fmt and "fields" in fmt and header != fmt["fields"]:
-                raise ValueError(f"Cabeçalho TXT não corresponde a fields: {template}")
-    return [output | {"temp": str(temp), "record_count": 0, "control_columns": []}]
+
+def _txt_delimiter(stream):
+    # Use o cabeçalho para que vírgulas decimais nos dados não confundam a detecção.
+    first = next((line for line in stream if line.strip()), "")
+    stream.seek(0)
+    header = re.sub(r'"(?:[^"]|"")*"', "", first)
+    return next((sep for sep in ("|", "\t", ";", ",") if sep in header), "|")
+
+
+def _write_txt(original, target, delimiter, fmt, headers_only):
+    # Guarde um registro lógico por vez para preservar a grafia e a quebra de linha.
+    lines = []
+
+    def capture():
+        for line in original:
+            lines.append(line)
+            yield line
+
+    has_header = not fmt or fmt["has_header"]
+    fields = fmt.get("fields") if fmt else None
+    if headers_only and not has_header:
+        csv.writer(target, delimiter="|").writerow(fields)
+        return
+
+    width = len(fields) if fields else None
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, delimiter="|")
+    reader = csv.reader(capture(), delimiter=delimiter, strict=True)
+    for row in reader:
+        raw = "".join(lines)
+        lines.clear()
+        body = raw.rstrip("\r\n")
+        ending = raw[len(body):]
+        if not row:
+            if not headers_only:
+                target.write(ending)
+            continue
+        # Um delimitador além das colunas declaradas é um terminador da origem.
+        trailing = len(body) - len(body.rstrip(delimiter))
+        extra = min(trailing, max(0, len(row) - (width or 1)))
+        if extra:
+            del row[-extra:]
+            body = body[:-extra]
+        if has_header:
+            if not any(value.strip() for value in row):
+                raise ValueError("TXT sem cabeçalho utilizável")
+            if fields and row != fields:
+                raise ValueError("Cabeçalho TXT não corresponde a fields")
+            width = len(row)
+            has_header = False
+        if delimiter != "|":
+            buffer.seek(0)
+            buffer.truncate()
+            writer.writerow(row)
+            body = buffer.getvalue()[:-2]  # O writer termina cada registro com CRLF.
+        if body.endswith("|"):
+            body += '""'  # Última coluna real com valor vazio.
+        target.write(body + ending)
+        if headers_only:
+            return
+    if headers_only:
+        raise ValueError("Modelo TXT sem cabeçalho")
+
+
+def _prepare_txt(source, output, config, stage, *, headers_only=False):
+    fmt = _txt_format(output, config)
+    if fmt:
+        encoding = fmt["encoding"]
+    else:
+        # Sem BOM, trate cada byte literalmente. Os separadores são ASCII tanto
+        # em UTF-8 quanto em Windows-1252, inclusive em arquivos com bytes legados.
+        candidates = _csv_encodings(source, "auto")
+        encoding = candidates[0] if len(candidates) == 1 else "latin-1"
+    temp = Path(stage) / "payload.txt"
+    with source.open(encoding=encoding, newline="", errors="surrogateescape") as original, \
+            temp.open("w", encoding=encoding, newline="", errors="surrogateescape") as target:
+        delimiter = fmt["delimiter"] if fmt else _txt_delimiter(original)
+        _write_txt(original, target, delimiter, fmt, headers_only)
+    return [output | {"temp": str(temp), "record_count": 0 if headers_only else None,
+                      "txt_delimiter": "|", "control_columns": []}]
 
 
 def _csv_encodings(path, configured):
@@ -293,7 +351,7 @@ def prepare_headers(source, template, processor, job, outputs, stage, config, md
     if processor == "csv-encoding-conversor":
         return _prepare_csv(source, job, outputs[0], stage, config["settings"], template=template)
     if processor == "txt-tunnel":
-        return _txt_template_header(template, outputs[0], config, Path(stage) / "payload.txt")
+        return _prepare_txt(template, outputs[0], config, stage, headers_only=True)
     headers = []
     if processor == "xlsx-to-csv":
         from openpyxl import load_workbook
@@ -326,15 +384,14 @@ def prepare_headers(source, template, processor, job, outputs, stage, config, md
     return results
 
 
-def prepare(source, processor, job, outputs, stage, settings, mdb_backend):
+def prepare(source, processor, job, outputs, stage, config, mdb_backend):
+    settings = config["settings"]
     if processor == "csv-encoding-conversor":
         return _prepare_csv(source, job, outputs[0], stage, settings)
     if processor == "xlsx-to-csv":
         return _excel_prepare(source, job, outputs, stage, settings)
     if processor == "txt-tunnel":
-        temp = Path(stage) / "payload.txt"
-        shutil.copyfile(source, temp)
-        return [outputs[0] | {"temp": str(temp), "record_count": None}]
+        return _prepare_txt(source, outputs[0], config, stage)
     names = [o["selector"] for o in outputs]
     raw = mdb_backend.extract(source, job, names, stage)
     if set(raw) != set(names) or not all(Path(p).is_file() for p in raw.values()):
