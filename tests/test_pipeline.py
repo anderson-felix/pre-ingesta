@@ -153,12 +153,15 @@ class PipelineTests(unittest.TestCase):
         for blank in ("", None, "   "):
             job["prefix"] = blank
             self.assertEqual(self.execute()["skipped"], 1)
+        original = previous.read_bytes()
         job["prefix"] = "BRA_"
-        self.assertIn("Saídas antigas", self.execute()["failures"][0]["error"])
-        previous.rename(self.root / "arquivado.csv")
         result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
         self.assertEqual(result["reprocessed"], 1)
         self.assertEqual(Path(result["outputs"][0]).name, "BRA_BASE_202601.csv")
+        self.assertEqual(previous.read_bytes(), original)
+        self.assertEqual({r[1] for r in self.read_csv(self.root / "file_metadata.csv")[1:]}, {"BRA_BASE.csv"})
+        self.assertEqual(self.execute()["metadata"][0]["files"], 1)
 
     def test_headers_deterministic_and_unique(self):
         names, _ = normalize_headers(["A", "A", "A_2", "", "á", "!!!", "Descrição/Valor"])
@@ -721,17 +724,120 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(rows[0]), 14)
         self.assertEqual(rows[1][:5], ["001", "NA", "2026", "0001", "0002"])
 
-    def test_configuration_change_selection_and_stale_outputs(self):
+    def test_configuration_change_selection_preserves_and_reactivates_outputs(self):
         job = self.add_job("xlsx-to-csv")
         self.workbook()
         self.execute()
+        stale = self.root / "out/MENSAL/SINISTROS_202602.csv"
+        original = stale.read_bytes()
         job["tabs"] = ["PREMIOS"]
         result = self.execute()
-        self.assertEqual(result["status"], "failed")
-        self.assertIn("Saídas antigas", result["failures"][0]["error"])
-        stale = self.root / "out/MENSAL/SINISTROS_202602.csv"
-        stale.rename(self.root / "quarantine.csv")
-        self.assertEqual(self.execute()["reprocessed"], 1)
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(result["reprocessed"], 1)
+        self.assertEqual(stale.read_bytes(), original)
+        self.assertIn("SINISTROS_202602.csv", Path(result["log_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(self.execute()["metadata"][0]["files"], 1)
+        job["tabs"] = ["*"]
+        restored = self.execute()
+        self.assertEqual(restored["status"], "success", restored["failures"])
+        self.assertEqual(restored["metadata"][0]["files"], 2)
+
+    def test_mapping_changes_do_not_force_partial_or_empty_catalog_failure(self):
+        self.cfg["settings"].update(mes_ref="202608", continue_on_error=False)
+        job = self.add_job("xlsx-to-csv", source_path="in/Mapa.xlsx", have_mes_ref=False,
+                           final_path="out/Mappings", tabs=["SUBSCRICAO", "FATOR"])
+        txt = self.add_job("txt-tunnel", id="segurado", source_path="in/Mapa.txt", have_mes_ref=True)
+        self.cfg["metadata-builder"] = [
+            {"id": ext, "source_paths": ["out/MENSAL", "out/Mappings"], "final_path": ".",
+             "extensions": ["." + ext], "allow_empty": True, "output_filename": ext + "_metadata.csv"}
+            for ext in ("csv", "txt")]
+        self.workbook("Mapa.xlsx", {name: [["Valor"], [1]] for name in ("SUBSCRICAO", "FATOR", "CREDITO")})
+        self.source("Mapa_202608.txt", "ID|Nome\n1|Teste\n")
+        first = self.execute()
+        self.assertEqual(first["status"], "success", first["failures"])
+        original = {Path(p): Path(p).read_bytes() for p in first["outputs"]}
+        (self.root / "out/Mappings/externo.csv").write_bytes(b"A\n42\n")
+        self.cfg["settings"]["mes_ref"] = "202609"
+        job.update(prefix="FIP_", tabs=["SUBSCRICAO", "CREDITO"])
+        self.cfg["txt-tunnel"].remove(txt)
+        for _ in range(2):
+            result = self.execute()
+            self.assertEqual(result["status"], "success", result["failures"])
+            self.assertEqual([(m["status"], m["files"]) for m in result["metadata"]],
+                             [("success", 3), ("success", 0)])
+            self.assertEqual({r[1] for r in self.read_csv(self.root / "csv_metadata.csv")[1:]},
+                             {"FIP_SUBSCRICAO.csv", "FIP_CREDITO.csv", "externo.csv"})
+            self.assertEqual(self.read_csv(self.root / "txt_metadata.csv"), [COLUMNS])
+            self.assertEqual({p: p.read_bytes() for p in original}, original)
+        self.cfg["txt-tunnel"].append(txt)
+        self.cfg["settings"]["mes_ref"] = "202608"
+        self.assertEqual(self.execute()["metadata"][1]["files"], 1)
+
+    def test_moved_source_same_job_and_month_republishes_verified_target(self):
+        self.cfg["settings"]["mes_ref"] = "202609"
+        job = self.add_job("txt-tunnel", source_path="in/Mapa.txt", have_mes_ref=True)
+        source = self.source("Mapa_202609.txt", "Codigo|Nome\n1|A\n")
+        target = Path(self.execute()["outputs"][0])
+        (self.root / "in/novo").mkdir()
+        moved = source.rename(self.root / "in/novo" / source.name)
+        moved.write_bytes(b"Codigo|Nome\n2|B\n")
+        job["source_path"] = "in/novo/Mapa.txt"
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(target.read_bytes(), moved.read_bytes())
+        self.assertEqual(result["metadata"][0]["files"], 1)
+        self.assertEqual(self.execute()["skipped"], 1)
+
+    def test_rollover_keeps_only_still_selected_tabs_from_previous_month(self):
+        self.cfg["settings"]["mes_ref"] = "202608"
+        job = self.add_job("xlsx-to-csv", source_path="in/Mapa.xlsx")
+        self.workbook("Mapa_202608.xlsx")
+        self.workbook("Mapa_202609.xlsx")
+        self.assertEqual(self.execute()["metadata"][0]["files"], 2)
+        self.cfg["settings"]["mes_ref"] = "202609"
+        job["tabs"] = ["PREMIOS"]
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(result["metadata"][0]["files"], 2)
+        self.assertEqual({r[1] for r in self.read_csv(self.root / "file_metadata.csv")[1:]}, {"PREMIOS.csv"})
+        self.assertTrue((self.root / "out/MENSAL/SINISTROS_202608.csv").is_file())
+
+    def test_changed_path_cannot_claim_an_edited_output(self):
+        job = self.add_job(source_path="in/BASE_202601.csv")
+        source = self.source()
+        target = Path(self.execute()["outputs"][0])
+        target.write_bytes(b"alterado externamente")
+        (self.root / "nova").mkdir()
+        job["source_path"] = str(source.rename(self.root / "nova" / source.name))
+        result = self.execute()
+        self.assertIn("alterada externamente", result["failures"][0]["error"])
+        self.assertEqual(target.read_bytes(), b"alterado externamente")
+
+    def test_removing_last_job_only_logs_and_allows_empty_catalog(self):
+        self.add_job()
+        self.source()
+        self.cfg["metadata-builder"][0]["allow_empty"] = True
+        target = Path(self.execute()["outputs"][0])
+        self.cfg["csv-encoding-conversor"].clear()
+        result = self.execute()
+        self.assertEqual(result["status"], "success", result["failures"])
+        self.assertEqual(result["warnings"], [])
+        self.assertTrue(target.is_file())
+        self.assertEqual(self.read_csv(self.root / "file_metadata.csv"), [COLUMNS])
+
+    def test_csv_failure_does_not_block_txt_catalog_in_same_folder(self):
+        self.add_job()
+        self.source(content="A;B\n1;2;3\n")
+        self.cfg["metadata-builder"] = [
+            {"id": "txt", "source_path": "out", "final_path": ".", "extensions": [".txt"],
+             "output_filename": "txt_metadata.csv", "allow_empty": True}]
+        result = self.execute()
+        self.assertEqual([f["stage"] for f in result["failures"]], ["convert"])
+        self.assertEqual(result["metadata"][0]["status"], "success")
+        self.assertEqual(self.read_csv(self.root / "txt_metadata.csv"), [COLUMNS])
+        (self.root / "out/MENSAL/externo.txt").write_bytes(b"ID|Valor\n2|abc\n")
+        result = self.execute()
+        self.assertEqual(result["metadata"][0]["files"], 1)
 
     def test_xlsx_selection_and_star(self):
         job = self.add_job("xlsx-to-csv", tabs=["PREMIOS"])

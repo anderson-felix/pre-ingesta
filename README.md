@@ -66,7 +66,7 @@ Na configuração operacional, o MDB `FIP_BRA_202608_30092026.mdb` usa a regex `
 
 Origem e destino equivalentes são rejeitados. Arquivos temporários do Excel (`~$`), diretórios/arquivos `.preingesta-*`, arquivos `.tmp`, `.lock`, `.partial`, `.staging`, logs, histórico, metadados atuais e anteriormente registrados e todas as pastas de saída dos conversores são excluídos da descoberta de fontes. Pastas de logs e histórico devem ficar fora dos destinos de dados. Mantenha diretórios de entrada separados dos finais.
 
-Padrões sobrepostos para a mesma origem, nomes derivados em colisão, destinos pertencentes a outra origem e arquivos de destino preexistentes sem dono no histórico produzem erro antes da publicação. A verificação é conservadora: conflitos de destino/padrões bloqueiam publicação na pasta afetada. Para uma migração inicial, mova os arquivos antigos para uma quarentena **fora dos escopos ativos**, em vez de apagar o histórico ou permitir sobrescrita indiscriminada.
+Padrões sobrepostos para a mesma origem, nomes derivados em colisão, destinos pertencentes a outro job e arquivos de destino preexistentes sem dono no histórico produzem erro antes da publicação. Conflitos de destino ou de padrões bloqueiam a publicação da extensão afetada na pasta. Para uma migração inicial, mova os arquivos sem histórico para uma quarentena **fora dos escopos ativos**.
 
 ### Seleção e nomes
 
@@ -74,7 +74,7 @@ Excel e MDB geram um CSV por aba ou tabela. O nome começa com o `prefix` opcion
 
 Antes de gravar os arquivos, o fluxo limpa o nome-base completo, incluindo o prefixo opcional. Remove acentos e pontuação, troca cada sequência de espaços por `_` e conserva letras, números e sublinhados. O ponto separa o nome da extensão. Por exemplo, `Fluxo Mov. PSL e PDR Congênere 202608.csv` com prefixo `BRA_` gera `BRA_Fluxo_Mov_PSL_e_PDR_Congenere_202608.csv`. A seleção das origens continua usando os nomes originais. Se dois arquivos resultarem no mesmo destino, o fluxo aponta a colisão antes da publicação.
 
-Para prefixar o próprio catálogo, preencha `prefix` no job `metadata-builder`. Ao reprocessar uma origem do mesmo job que usava a convenção `arquivo__aba.csv` ou um nome anterior à limpeza, o fluxo preserva os arquivos anteriores no destino para arquivamento manual. Depois de confirmar a nova publicação, o catálogo usa os novos nomes. Mudanças adicionais de prefixo ou seleção continuam sujeitas à verificação de saídas antigas.
+Para prefixar o próprio catálogo, preencha `prefix` no job `metadata-builder`. Ao trocar o prefixo ou migrar da convenção `arquivo__aba.csv` ou de um nome anterior à limpeza, o fluxo preserva os arquivos anteriores no destino. Depois de confirmar a nova publicação, o catálogo usa os novos nomes.
 
 Excel e MDB usam `tabs: ["BASE_PREMIOS", "BASE_SINISTROS"]` ou `tabs: ["*"]`. Por conveniência, `tabs: "*"` também é aceito. Não se pode combinar `*` com nomes explícitos ou repetir nomes. A seleção de abas Excel exige a capitalização original. No MDB, a seleção aceita diferenças de maiúsculas e minúsculas e usa o nome da tabela do Access na saída. Um nome inexistente mostra a lista disponível. Para MDB, `*` seleciona somente tabelas do tipo `TABLE`, excluindo nomes de sistema `MSys`, `USys` e `~`.
 
@@ -179,7 +179,9 @@ A assinatura abrange o job completo (incluindo destino, encoding, delimitador, t
 
 Uma fonte é ignorada somente quando modificação em nanossegundos, tamanho, assinatura, seleção efetiva e presença/fingerprint das saídas correspondem ao último sucesso. Origem nova, modificação diferente, configuração/versão diferente, saída ausente/modificada ou publicação pendente causam processamento. Falhas não apagam o último sucesso. Uma versão sem sucesso válido é tentada novamente. Para `*`, as abas/tabelas são enumeradas novamente e sua lista efetiva é registrada. Não se calcula hash integral dos arquivos; a precisão real do timestamp depende do filesystem.
 
-Ao trocar `settings.mes_ref`, as saídas concluídas de outros meses do mesmo job podem continuar no destino e participar do catálogo completo. Publicações pendentes ainda exigem recuperação. Se uma mudança retirar saídas da seleção de abas/tabelas ou alterar o destino, a existência das saídas anteriores bloqueia a fonte. Saídas de fontes/jobs removidos também são reportadas como órfãs. Para retirá-las do escopo, mova-as para quarentena fora dos diretórios consumidos.
+Ao trocar apenas `settings.mes_ref`, as saídas concluídas de outros meses do mesmo job continuam participando do catálogo completo. Ao remover um job, trocar a origem ou o destino, mudar o prefixo ou retirar abas e tabelas, o fluxo registra a mudança no log em `[config]`. Os arquivos que saíram da seleção permanecem no disco e ficam fora dos metadados, inclusive nas execuções seguintes. Os arquivos externos continuam elegíveis para o catálogo completo.
+
+Ao mover uma origem, mantenha o ID do job. O fluxo pode reutilizar o mesmo destino para o mesmo processador, competência e aba ou tabela se o tamanho e a data de modificação da saída corresponderem ao último sucesso. A mesma verificação permite reativar uma aba que saiu da seleção. Uma publicação pendente ainda exige recuperação. Se uma origem desaparecer sem mudança na configuração, continuam valendo as verificações de disponibilidade e as regras de competência mensal.
 
 ## Publicação, concorrência e recuperação
 
@@ -205,7 +207,7 @@ Os dois jobs usam `allow_empty: true` para gerar o catálogo só com o cabeçalh
 
 O gerador usa `chardet` nos primeiros `sample_bytes` bytes (50.000 por padrão) e `csv.Sniffer` para detectar vírgula, ponto e vírgula, tabulação ou barra vertical. O notebook usa vírgula como fallback. Arquivos temporários, metadados e diretórios de staging ficam fora do catálogo.
 
-Um catálogo completo pode incluir arquivos externos da pasta. Se houver falhas no escopo, o catálogo parcial inclui exclusivamente as saídas das fontes publicadas com sucesso ou revalidadas como atualizadas nesta execução. Tabelas de uma publicação MDB interrompida ficam fora do conjunto, mesmo quando um CSV já chegou ao destino. O resumo indica `metadata[].status = "partial"`. Quando nenhum arquivo confirmado é legível, o gerador preserva o catálogo anterior e registra a falha. Com `continue_on_error=false`, uma falha interrompe o fluxo antes dos metadados.
+As falhas afetam o catálogo de acordo com as pastas e extensões selecionadas. Com `continue_on_error=true`, por exemplo, uma falha ao gerar um CSV permite gerar normalmente o catálogo exclusivo de TXT na mesma pasta. Se houver falhas no escopo, o catálogo parcial inclui exclusivamente as saídas das fontes publicadas com sucesso ou revalidadas como atualizadas nesta execução. Tabelas de uma publicação MDB interrompida ficam fora do conjunto, mesmo quando um CSV já chegou ao destino. O resumo indica `metadata[].status = "partial"`. Quando nenhum arquivo confirmado é legível, o gerador preserva o catálogo anterior e registra a falha. Com `continue_on_error=false`, uma falha interrompe o fluxo antes dos metadados.
 
 As **seis colunas e sua ordem** permanecem:
 

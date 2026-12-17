@@ -1,6 +1,6 @@
 {
   "settings": {
-    "mes_ref": "202608",
+    "mes_ref": "202609",
     "history_path": "./state/processing_history.json",
     "log_path": "./logs",
     "output_encoding": "utf-8",
@@ -165,7 +165,8 @@
       "id": "BRA_Mapping_FIP",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\MAPPING_FIP.xlsx",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
-      "tabs": ["CR_SUBSCRICAO_BRA", "CR_OPERACIONAL_BRA", "Fator_Risco_Credito_BRA"],
+      "tabs": ["CR_SUBSCRICAO_BRA", "CR_OPERACIONAL_BRA", "CR_CREDITO_BRA", "CMPID"],
+      "prefix": "FIP_",
       "have_mes_ref": false,
       "formula_policy": "cached",
       "column_formats": {}
@@ -184,7 +185,7 @@
       "id": "BRA_MAP_NOME_GRUPO_RAMOS",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\NOME_GRUPO_RAMOS.xlsx",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
-      "tabs": ["RESERVING_CLASS_APOLICE", "CAT_LOSSES", "OUTLIERS", "GRUPO_RAMO_MIGRACAO", "RESERVING_CLASS_CONTRATO"],
+      "tabs": ["RESERVING_CLASS_APOLICE", "CAT_LOSSES", "OUTLIERS", "GRUPO_RAMO_MIGRACAO", "GRUPO_RAMO_SUSEP"],
       "prefix": "BRA_MAP_",
       "have_mes_ref": false,
       "formula_policy": "cached_or_blank",
@@ -261,7 +262,7 @@
       "id": "BRE_Mapping_FIP",
       "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRE\\01_FECHAMENTO\\MAPPINGS\\MAPPING_FIP.xlsx",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
-      "tabs": ["CR_SUBSCRICAO_BRE", "CR_OPERACIONAL_BRE", "Fator_Risco_Credito_BRE"],
+      "tabs": ["CR_SUBSCRICAO_BRE", "CR_OPERACIONAL_BRE", "CR_CREDITO_BRE"],
       "have_mes_ref": false,
       "formula_policy": "reject",
       "column_formats": {}
@@ -307,7 +308,7 @@
     },
     {
       "id": "BRA_MAP_NOME_SEGURADO",
-      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\MAP_NOME_SEGURADO.txt",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\Public24h\\Atuarial\\QLIKVIEW\\FECHAMENTO\\BRA\\01_FECHAMENTO\\MAPPINGS\\MAP_SEGURADO\\MAP_NOME_SEGURADO.txt",
       "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mensal",
       "have_mes_ref": true,
       "prefix": "BRA_"
@@ -336,8 +337,11 @@
       "extensions": [".csv"],
       "allow_empty": true
     }
+   
   ]
 }
+ 
+ 
  
  
  

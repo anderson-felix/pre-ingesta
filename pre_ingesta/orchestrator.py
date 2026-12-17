@@ -16,6 +16,25 @@ from .discovery import belongs_to_other_month, discover, header_templates, metad
 from .history import History, identity, signature
 
 
+def output_scope(processor, job):
+    """Os catálogos CSV e TXT podem ler a mesma pasta de forma independente."""
+    return job["final_path"], ".txt" if processor == "txt-tunnel" else ".csv"
+
+
+def deselected_monthly_outputs(record, job, outputs):
+    """Preserva as competências anteriores das tabelas que continuam selecionadas."""
+    previous = record["effective_config"]
+    if any(previous.get(k) != job.get(k) for k in ("prefix", "mes_ref_separator")):
+        return outputs
+    tabs = job.get("tabs", ["*"])
+    if tabs == ["*"]:
+        return []
+    if record["processor"] == "mdb-to-csv":
+        selected = {name.casefold() for name in tabs}
+        return [o for o in outputs if o["selector"].casefold() not in selected]
+    return [o for o in outputs if o["selector"] not in tabs]
+
+
 def legacy_tab_output(output, record):
     """Reconhece exclusivamente o nome arquivo__aba.csv comprovado pelo histórico."""
     selector = output.get("selector")
@@ -52,6 +71,7 @@ class Runner:
         self.log_file = None
         self.blocked_scopes = set()
         self.confirmed_keys = set()
+        self.inactive_paths = {}
         self.superseded_outputs = []
         self.summary = {"run_id": self.run_id, "status": "success", "found": 0,
                         "first_processed": 0, "reprocessed": 0, "skipped": 0,
@@ -75,7 +95,7 @@ class Runner:
         self.event(stage, str(exc), job, source, status="failed", operation=operation,
                    exception_type=failure["exception_type"], winerror=failure["winerror"], error_path=failure["error_path"])
         if job and stage != "metadata":
-            self.blocked_scopes.add(job["final_path"])
+            self.blocked_scopes.add(output_scope(processor, job))
         if key:
             self.history.record(key, self.attempt(processor, job, source, attrs, sig, "failed", outputs or [], error=str(exc), stage=stage))
 
@@ -89,6 +109,13 @@ class Runner:
         self.summary["warnings"].append(message)
         self.event("warning", message, job)
 
+    def exclude_from_catalog(self, key, record, outputs):
+        if outputs:
+            paths = [o["path"] for o in outputs]
+            self.inactive_paths.update((canonical(p), key) for p in paths)
+            self.event("config", "Saídas anteriores fora da seleção atual", record.get("effective_config"),
+                       record["source"], paths=paths, status="info")
+
     def retain_published_month(self, processor, job, month, sig, *, headers_only=False):
         """Reutiliza uma publicação confirmada quando a origem deixou de estar disponível."""
         retained = False
@@ -100,7 +127,7 @@ class Runner:
                     and attempt.get("processor") == processor and attempt.get("effective_config") == job
                     and mes_ref(attempt.get("source_name") or attempt["source"], job) == month):
                 raise ValueError("Publicação real pendente; a recuperação exige a origem da competência")
-            if (entry.get("outputs_retired") or entry.get("released_headers") or bool(success.get("header_template")) != headers_only
+            if (entry.get("outputs_retired") or entry.get("released_outputs") or bool(success.get("header_template")) != headers_only
                     or success.get("processor") != processor or success.get("job_id") != job["id"]):
                 continue
             if (success.get("monthly_job_signature", success.get("config_signature")) != sig
@@ -146,20 +173,32 @@ class Runner:
             raise ValueError(f"Nenhum modelo com cabeçalho utilizável para {month}: {last_error}") from last_error
         return None
 
-    def replaceable_headers(self, old_key, processor, job, source, month, output):
-        """Só permite transferir um destino entre origens quando ele é um cabeçalho deste job e mês."""
+    def check_output_transfer(self, old_key, processor, job, source, month, output, template):
+        """Valida uma mudança de origem ou a substituição de um cabeçalho mensal."""
         old = self.history.entry(old_key)
         owner = old.get("last_success") or old.get("last_attempt", {})
         if owner.get("source") and canonical(owner["source"]) == canonical(source) and owner.get("processor") == processor:
             raise ValueError(f"ID do job alterado para uma origem já processada: {job['id']!r}; "
                              f"mantenha o ID anterior {owner.get('job_id')!r} para preservar a propriedade e reprocessar {output['path']}")
         owned = self.history.owned_outputs(old)
+        target = canonical(output["path"])
+        prior = [o for o in owned if canonical(o["path"]) == target and o["selector"] == output["selector"]]
+        previous = owner.get("effective_config", {})
+        if (prior and not old.get("pending_publication") and owner.get("processor") == processor
+                and owner.get("job_id") == job["id"] and previous.get("source_path") != job["source_path"]
+                and mes_ref(owner.get("source_name") or owner["source"], previous) == mes_ref(source, job)):
+            if Path(output["path"]).exists():
+                if template and not prior[0].get("header_sha256"):
+                    raise ValueError(f"Origem ausente; saída real existente preservada: {output['path']}")
+                if prior[0].get("fingerprint") != fingerprint(output["path"]):
+                    raise ValueError(f"Saída anterior alterada externamente: {output['path']}")
+            self.event("config", "Caminho de origem alterado para o mesmo destino", job, source,
+                       previous_source=owner["source"], output=output["path"], status="info")
+            return
         if (not month or processor not in ("xlsx-to-csv", "mdb-to-csv") or owner.get("processor") != processor
                 or not owner.get("header_template") or owner.get("effective_config") != job
                 or mes_ref(owner["source_name"], job) != month or not all(o.get("header_sha256") for o in owned)):
             raise ValueError(f"Destino pertence a outra origem/job no histórico: {output['path']}")
-        target = canonical(output["path"])
-        prior = [o for o in owned if canonical(o["path"]) == target and o["selector"] == output["selector"]]
         if not prior or (Path(output["path"]).exists() and not any(self.matches_header(o) for o in prior)):
             raise ValueError(f"Saída de cabeçalho alterada externamente: {output['path']}")
 
@@ -220,7 +259,7 @@ class Runner:
                         if source_key in seen:
                             for earlier in tasks:
                                 if canonical(earlier["source"]) == source_key:
-                                    self.blocked_scopes.add(earlier["job"]["final_path"])
+                                    self.blocked_scopes.add(output_scope(earlier["processor"], earlier["job"]))
                             raise ValueError(f"Origem descoberta em jobs/padrões sobrepostos: {source}; job anterior={seen[source_key]}")
                         seen[source_key] = job["id"]
                         mes_ref(source, job)
@@ -238,22 +277,20 @@ class Runner:
                         if template and entry.get("pending_publication") and not entry["pending_publication"].get("header_template"):
                             raise ValueError("Publicação real pendente; a recuperação exige a origem da competência")
                         expected = {canonical(o["path"]) for o in outputs}
-                        obsolete = {o["path"]: o for o in previous if canonical(o["path"]) not in expected and Path(o["path"]).exists()}
+                        pending = entry.get("pending_publication", {})
+                        if pending and {canonical(o["path"]) for o in pending["outputs"]} != expected:
+                            raise ValueError("Publicação pendente; recupere a seleção anterior antes de alterá-la")
+                        obsolete = {o["path"]: o for o in previous if canonical(o["path"]) not in expected}
                         record = success or entry.get("last_attempt", {})
                         same_job = record.get("effective_config") == job
-                        legacy = []
-                        if same_job:
-                            for path, old in obsolete.items():
-                                if legacy_tab_output(old, record) or renamed_output(old, record, outputs):
-                                    legacy.append(path)
-                        for path in legacy:
-                            del obsolete[path]
-                        legacy.extend(entry.get("pending_publication", {}).get("legacy_paths", []))
-                        stale = sorted(p for p, o in obsolete.items() if not (same_job and o.get("header_sha256")))
-                        if stale:
-                            self.blocked_scopes.update(str(Path(p).parent) for p in stale)
-                            raise ValueError(f"Saídas antigas fora da seleção ativa: {stale}. Mova-as para quarentena fora de TODOS os escopos de ingestão e execute novamente")
-                        header_claims = {}
+                        obsolete_headers = [o for o in obsolete.values() if same_job and o.get("header_sha256")
+                                            and not (legacy_tab_output(o, record) or renamed_output(o, record, outputs))]
+                        legacy = sorted((obsolete.keys() - {o["path"] for o in obsolete_headers})
+                                        | set(pending.get("legacy_paths", [])))
+                        if legacy:
+                            self.event("config", f"Saídas preservadas fora do catálogo: {', '.join(legacy)}",
+                                       job, source, paths=legacy, status="info")
+                        output_claims = {}
                         for output in outputs:
                             target = canonical(output["path"])
                             if target == canonical(source):
@@ -261,14 +298,20 @@ class Runner:
                             if target in destinations:
                                 for earlier in tasks:
                                     if any(canonical(o["path"]) == target for o in earlier["outputs"]):
-                                        self.blocked_scopes.add(earlier["job"]["final_path"])
+                                        self.blocked_scopes.add(output_scope(earlier["processor"], earlier["job"]))
                                 raise ValueError(f"Colisão de destino: {output['path']}; responsável anterior={destinations[target]}")
                             if target in owners and owners[target] != key:
                                 old_key = owners[target]
-                                self.replaceable_headers(old_key, processor, job, source, month, output)
-                                header_claims.setdefault(old_key, set()).add(target)
+                                self.check_output_transfer(old_key, processor, job, source, month, output, template)
+                                output_claims.setdefault(old_key, set()).add(target)
                             elif Path(output["path"]).exists() and target not in owners:
-                                raise ValueError(f"Destino preexistente sem propriedade no histórico: {output['path']}; mova para quarentena antes da primeira execução")
+                                prior = entry.get("legacy_fingerprints", {}).get(target)
+                                if not prior:
+                                    raise ValueError(f"Destino preexistente sem propriedade no histórico: {output['path']}; mova para quarentena antes da primeira execução")
+                                if template:
+                                    raise ValueError(f"Origem ausente; saída anterior preservada: {output['path']}")
+                                if prior != fingerprint(output["path"]):
+                                    raise ValueError(f"Saída anterior alterada externamente: {output['path']}")
                             elif template and Path(output["path"]).exists():
                                 prior = [o for o in previous if canonical(o["path"]) == target]
                                 if any(not o.get("header_sha256") for o in prior):
@@ -280,8 +323,8 @@ class Runner:
                         reason = self.history.reason(key, attrs, sig, [o["path"] for o in outputs])
                         tasks.append({"processor": processor, "job": job, "source": source, "key": key,
                                       "sig": sig, "attrs": attrs, "outputs": outputs, "reason": reason,
-                                      "template": template, "headers": headers, "obsolete_headers": list(obsolete.values()),
-                                      "legacy_paths": legacy, "header_claims": header_claims})
+                                      "template": template, "headers": headers, "obsolete_headers": obsolete_headers,
+                                      "legacy_paths": legacy, "output_claims": output_claims})
                         self.event("discovery", reason or "atualizado", job, source, outputs=outputs)
                     except Exception as exc:
                         self.fail("preflight", exc, job, source, processor, key, attrs, sig, operation=operation)
@@ -290,9 +333,8 @@ class Runner:
         # Any collisions invalidate *both* parties; never publish either source.
         conflicting = {f["source"] for f in self.summary["failures"] if f["stage"] == "preflight" and ("Colisão" in f["error"] or "sobrepostos" in f["error"])}
         if conflicting:
-            # Scope blocking conservatively prevents all publication in affected folders.
-            tasks = [t for t in tasks if t["job"]["final_path"] not in self.blocked_scopes]
-        # Removed jobs/sources must not leave historical outputs active unnoticed.
+            tasks = [t for t in tasks if output_scope(t["processor"], t["job"]) not in self.blocked_scopes]
+        # Uma remoção no JSON não equivale ao desaparecimento de uma origem ainda configurada.
         active = {t["key"] for t in tasks} | self.confirmed_keys
         jobs_by_id = {(p, j["id"]): j for p in CONVERTERS for j in self.config[p]}
         failed_keys = {identity(p, j, Path(f["source"])) for f in self.summary["failures"] if f["source"] for p in CONVERTERS for j in self.config[p] if j["id"] == f["job_id"]}
@@ -301,23 +343,30 @@ class Runner:
                 continue
             success = entry.get("last_success", {})
             job = jobs_by_id.get((success.get("processor"), success.get("job_id")))
-            if not entry.get("pending_publication") and belongs_to_other_month(success, job, self.settings.get("mes_ref")):
-                continue
             historical_outputs = self.history.owned_outputs(entry)
             record = success or entry.get("last_attempt", {})
+            if not historical_outputs:
+                continue
             month = self.settings.get("mes_ref")
+            if not entry.get("pending_publication"):
+                if belongs_to_other_month(success, job, month):
+                    self.exclude_from_catalog(key, record, deselected_monthly_outputs(record, job, historical_outputs))
+                    continue
+                if job is None or job != record.get("effective_config"):
+                    self.exclude_from_catalog(key, record, historical_outputs)
+                    continue
             replacements = [t["key"] for t in tasks if t["processor"] == record.get("processor")
                             and t["job"] == record.get("effective_config")]
-            if (replacements and historical_outputs and month and record["effective_config"].get("have_mes_ref")
+            if (replacements and month and record["effective_config"].get("have_mes_ref")
                     and mes_ref(record.get("source_name") or record["source"], record["effective_config"]) == month
                     and (all(o.get("header_sha256") for o in historical_outputs)
                          or (not entry.get("pending_publication") and all(legacy_tab_output(o, record) for o in historical_outputs)))):
                 self.superseded_outputs.append((key, replacements, record))
                 continue
             for output in historical_outputs:
-                path = output["path"]
-                if Path(path).exists():
-                    self.blocked_scopes.add(str(Path(path).parent))
+                path = Path(output["path"])
+                if path.exists():
+                    self.blocked_scopes.add((str(path.parent), path.suffix.lower()))
                     self.fail("preflight", ValueError(f"Saída histórica sem origem/job ativo: {path}. Mova para quarentena ou restaure configuração/origem"))
         return tasks
 
@@ -365,7 +414,7 @@ class Runner:
                 intent["legacy_paths"] = sorted(set(task["legacy_paths"]))
             self.history.pending(key, intent, self.attempt(processor, job, source, attrs, sig, "failed", intent["outputs"],
                                                            error="Publicação ainda não confirmada", stage="publish"),
-                                 header_claims=task["header_claims"])
+                                 output_claims=task["output_claims"])
             publishing = True
             for output in prepared:
                 os.replace(output["temp"], output["path"])
@@ -433,6 +482,8 @@ class Runner:
         owners = self.history.owners()
         self.config["_legacy_data_paths"] = {canonical(p) for entry in self.history.data["entries"].values()
                                              for p in entry.get("legacy_paths", [])} - owners.keys()
+        # Uma mudança de pasta pode ter transferido o destino para a nova origem.
+        self.config["_legacy_data_paths"].update(path for path, key in self.inactive_paths.items() if owners.get(path) == key)
         confirmed = {canonical(o["path"]): o["fingerprint"] for key in self.confirmed_keys
                      for o in self.history.entry(key)["last_success"]["outputs"] if o.get("fingerprint")}
         publications = {}
@@ -455,7 +506,8 @@ class Runner:
             target = Path(job["final_path"]) / job["output_filename"]
             try:
                 partial = any(within(scope, root) or within(root, scope)
-                              for scope in self.blocked_scopes for root in job["source_paths"])
+                              for scope, ext in self.blocked_scopes if ext in job["extensions"]
+                              for root in job["source_paths"])
                 with tempfile.TemporaryDirectory(prefix=".preingesta-metadata-", dir=job["final_path"]) as scratch:
                     temp = Path(scratch) / "metadata.csv"
                     info = metadata.build(job, self.config, temp, publications, confirmed, partial)
@@ -510,14 +562,16 @@ class Runner:
                         self.remove_obsolete_headers([o for o in prior if o["path"] not in legacy])
                         self.history.retire_outputs(key, legacy_paths=legacy)
                     except (OSError, ValueError) as exc:
-                        self.blocked_scopes.update(str(Path(o["path"]).parent) for o in prior)
+                        for output in prior:
+                            path = Path(output["path"])
+                            self.blocked_scopes.add((str(path.parent), path.suffix.lower()))
                         self.fail("publish", exc)
             if self.summary["failures"] and not self.settings["continue_on_error"]:
                 for job in self.config["metadata-builder"]:
                     self.summary["metadata"].append({"job_id": job["id"], "status": "not_run", "reason": "interrompido após primeiro erro"})
             else:
                 self.make_metadata()
-            if not self.summary["found"] and not self.summary["files"]:
+            if not self.summary["found"] and not self.summary["files"] and not self.inactive_paths:
                 self.warn("Nenhuma entrada encontrada; verifique os padrões e a acessibilidade dos diretórios/compartilhamentos")
             if not self.summary["failures"] and self.summary["warnings"]:
                 self.summary["status"] = "warning"
