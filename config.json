@@ -71,6 +71,22 @@
       "prefix": "BRE_",
       "delimiter": ",",
       "have_mes_ref": true
+    },
+    {
+      "id": "CRAWLER_SUSEP_RATINGS",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Web_Crawler\\susep_ratings.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "have_mes_ref": false,
+      "encoding": "auto",
+      "delimiter": ";"
+    },
+    {
+      "id": "CRAWLER_SUSEP_RSS_LIST",
+      "source_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Web_Crawler\\lista_rsscodigo.csv",
+      "final_path": "\\\\lanapsmb01\\latam\\Brazil\\DPTO\\FINANCAS\\ATUARIAL\\Atuarial_Reserves\\adls_upload\\Mappings",
+      "encoding": "auto",
+      "have_mes_ref": false,
+      "delimiter": ";"
     }
   ],
   "mdb-to-csv": [
@@ -106,7 +122,8 @@
         "VALORESCACRED2",
         "Valoresprovtec",
         "ValoresCAcred1Ress",
-        "ValoresBalanDemon"
+        "ValoresBalanDemon",
+        "ContratosResseguro"
     ],
       "prefix": "BRE_",
       "have_mes_ref": true,
