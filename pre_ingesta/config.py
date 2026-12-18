@@ -1,4 +1,4 @@
-"""Carregamento estrito: todos os caminhos relativos partem do config.json."""
+"""Carrega a configuração e resolve caminhos a partir da pasta do arquivo."""
 
 import codecs
 import json
@@ -7,6 +7,7 @@ import re
 from pathlib import Path, PureWindowsPath
 
 from .common import INVALID_FILENAME_CHARS, canonical, normalize_name, output_filename, valid_mes_ref, within
+from .excel_config import read_workbook
 from .paths import absolute_path, has_glob
 
 CONVERTERS = ("csv-encoding-conversor", "xlsx-to-csv", "mdb-to-csv", "txt-tunnel")
@@ -58,11 +59,10 @@ def resolve(base, value):
     if os.name == "nt" and path.root and not path.drive:
         raise ValueError(
             f"Caminho Windows com raiz mas sem unidade/compartilhamento: {value!r}. "
-            "Para rede use //servidor/share/pasta ou duas barras iniciais "
-            "(quatro barras escapadas no JSON); para caminho local informe a unidade."
+            "Para rede use //servidor/share/pasta ou duas barras iniciais. Para caminho local informe a unidade."
         )
     if os.name == "nt" and path.drive and not path.root:
-        raise ValueError(f"Caminho relativo à unidade é ambíguo: {value!r}; use caminho absoluto ou relativo ao JSON")
+        raise ValueError(f"Caminho relativo à unidade é ambíguo: {value!r}. Use caminho absoluto ou relativo à configuração.")
     return str(path if path.is_absolute() else (base / path).absolute())
 
 
@@ -122,15 +122,21 @@ def invalid_constant(value):
 
 def load_config(path):
     path = absolute_path(path)
-    with path.open(encoding="utf-8") as stream:
-        config = json.load(stream, object_pairs_hook=no_duplicates, parse_constant=invalid_constant)
+    if path.suffix.lower() == ".xlsx":
+        config = read_workbook(path, SECTIONS)
+    elif path.suffix.lower() == ".json":
+        # Compatibilidade com chamadas antigas que passam o JSON explicitamente.
+        with path.open(encoding="utf-8") as stream:
+            config = json.load(stream, object_pairs_hook=no_duplicates, parse_constant=invalid_constant)
+    else:
+        raise ValueError(f"Formato de configuração inválido. Use uma planilha .xlsx: {path}")
     require(config, dict, "config")
     unknown(config, ("settings",) + SECTIONS, "config")
     supplied = config.get("settings", {})
     require(supplied, dict, "settings")
     unknown(supplied, set(DEFAULTS) | {"mes_ref"}, "settings")
     if "mes_ref" in supplied and not valid_mes_ref(supplied["mes_ref"]):
-        raise ValueError('settings.mes_ref: use texto no formato YYYYMM com mês de 01 a 12, por exemplo "202608"')
+        raise ValueError("settings.mes_ref: use o formato AAAAMM com mês de 01 a 12, por exemplo 202608")
     settings = DEFAULTS | supplied
     if encoding(settings["output_encoding"]) != "utf-8" or settings["output_delimiter"] != ",":
         raise ValueError("Contrato de saída obrigatório: UTF-8 sem BOM, delimitador vírgula")
@@ -199,7 +205,7 @@ def load_config(path):
                 tabs = [tabs] if tabs == "*" else tabs
                 require(tabs, list, "tabs")
                 if not tabs or any(type(t) is not str or not t.strip() for t in tabs):
-                    raise ValueError("tabs exige uma lista não vazia de nomes ou ['*']")
+                    raise ValueError("tabs exige pelo menos um nome ou *")
                 if len(set(tabs)) != len(tabs) or ("*" in tabs and tabs != ["*"]):
                     raise ValueError("tabs duplicadas ou '*' combinado com nomes explícitos")
                 job["tabs"] = tabs

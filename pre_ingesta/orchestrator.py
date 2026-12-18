@@ -334,7 +334,7 @@ class Runner:
         conflicting = {f["source"] for f in self.summary["failures"] if f["stage"] == "preflight" and ("Colisão" in f["error"] or "sobrepostos" in f["error"])}
         if conflicting:
             tasks = [t for t in tasks if output_scope(t["processor"], t["job"]) not in self.blocked_scopes]
-        # Uma remoção no JSON não equivale ao desaparecimento de uma origem ainda configurada.
+        # Uma linha omitida ou inativa difere de uma origem ativa que desapareceu.
         active = {t["key"] for t in tasks} | self.confirmed_keys
         jobs_by_id = {(p, j["id"]): j for p in CONVERTERS for j in self.config[p]}
         failed_keys = {identity(p, j, Path(f["source"])) for f in self.summary["failures"] if f["source"] for p in CONVERTERS for j in self.config[p] if j["id"] == f["job_id"]}

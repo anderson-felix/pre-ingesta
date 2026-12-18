@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,13 +21,12 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(notebook["nbformat"], 4)
         cells = [c for c in notebook["cells"] if c["cell_type"] == "code"]
         self.assertEqual(len(cells), 2)
-        config = json.loads((project / "config.example.json").read_text(encoding="utf-8"))
         cwd = Path.cwd()
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            shutil.copyfile(project / "config.example.xlsx", root / "config.xlsx")
             generate(root)
-            load_config(root / "config.json")
+            load_config(root / "config.xlsx")
             namespace = {}
             try:
                 os.chdir(root)

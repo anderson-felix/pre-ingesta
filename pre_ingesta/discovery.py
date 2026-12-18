@@ -27,6 +27,8 @@ def metadata_paths(config):
 def excluded(path, config, data_outputs=False):
     if temporary(path) or canonical(path) in metadata_paths(config):
         return True
+    if config.get("config_path") and canonical(path) == canonical(config["config_path"]):
+        return True
     settings = config["settings"]
     if canonical(path) == canonical(settings["history_path"]) or within(path, settings["log_path"]):
         return True
@@ -41,7 +43,7 @@ def _file_for_month(path, job, month):
         start, end = match.span("mes_ref")
         stem = stem[:start] + month + stem[end:]
     else:
-        # Aceita o caminho legado BASE_YYYYMM ao mudar o separador no JSON.
+        # Aceita o caminho legado BASE_YYYYMM ao mudar o separador na configuração.
         base, marker, old_month = stem.rpartition("_")
         if separator != "_" and "mes_ref_regex" not in job and marker and valid_mes_ref(old_month):
             stem = base

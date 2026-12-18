@@ -99,12 +99,12 @@ class WindowsPathTests(unittest.TestCase):
                 load_config(path)
 
     def test_operational_config_static_validation_without_network(self):
-        path = Path(__file__).resolve().parents[1] / "config.json"
+        path = Path(__file__).resolve().parents[1] / "config.xlsx"
 
         def lexical(value):
             return ntpath.normcase(ntpath.abspath(os.fspath(value)))
 
-        # Only replace filesystem canonicalization; all JSON/type/selector/path
+        # Only replace filesystem canonicalization; all Excel/type/selector/path
         # and contract validation still runs. Never discover or execute jobs here.
         with patch("pre_ingesta.config.canonical", side_effect=lexical), patch("pre_ingesta.common.canonical", side_effect=lexical):
             config = load_config(path)
